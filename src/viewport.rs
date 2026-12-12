@@ -1316,53 +1316,29 @@ fn ensure_non_empty(
 }
 
 fn normalize_anchor_for_rows(rows: &[VisualRow], anchor: VisualAnchor) -> (VisualAnchor, usize) {
-    let maximum = rows
-        .iter()
-        .map(|row| row.content_range.end)
-        .max()
-        .unwrap_or(0);
+    // 折り返しで分割されたtabは複数行に重なるが、各行の開始・終了offsetはどちらも単調。
+    let last = rows.len() - 1;
+    let maximum = rows[last].content_range.end;
     let byte_offset = anchor.byte_offset.min(maximum);
-    let matching_count = rows
-        .iter()
-        .filter(|row| row_contains_byte(row, byte_offset))
-        .count();
-
-    if matching_count > 0 {
-        let fragment_ordinal = anchor.fragment_ordinal.min(matching_count - 1);
-        let row_index = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row_contains_byte(row, byte_offset))
-            .nth(fragment_ordinal)
-            .map_or(0, |(index, _)| index);
-        return (
-            VisualAnchor::new(anchor.line_id, byte_offset).with_fragment_ordinal(fragment_ordinal),
-            row_index,
-        );
+    let normalized = VisualAnchor::new(anchor.line_id, byte_offset);
+    if byte_offset == maximum {
+        return (normalized, last);
     }
-
-    let row_index = rows
-        .last()
-        .filter(|row| row.content_range.end == byte_offset)
-        .map(|_| rows.len() - 1)
-        .unwrap_or_else(|| {
-            rows.iter()
-                .position(|row| row.content_range.end >= byte_offset)
-                .unwrap_or(rows.len() - 1)
-        });
-    (VisualAnchor::new(anchor.line_id, byte_offset), row_index)
-}
-
-fn row_contains_byte(row: &VisualRow, byte_offset: usize) -> bool {
-    row.content_range.contains(&byte_offset)
-        || (row.content_range.is_empty() && byte_offset == row.content_range.start)
+    let first = rows.partition_point(|row| row.content_range.end <= byte_offset);
+    let fragment = rows[first + 1..]
+        .iter()
+        .take(anchor.fragment_ordinal)
+        .take_while(|row| row.content_range.start <= byte_offset)
+        .count();
+    (normalized.with_fragment_ordinal(fragment), first + fragment)
 }
 
 fn anchor_for_row_at(line_id: LineId, rows: &[VisualRow], row_index: usize) -> VisualAnchor {
     let byte_offset = rows[row_index].content_range.start;
     let fragment_ordinal = rows[..row_index]
         .iter()
-        .filter(|row| row_contains_byte(row, byte_offset))
+        .rev()
+        .take_while(|row| row.content_range.end > byte_offset)
         .count();
     VisualAnchor::new(line_id, byte_offset).with_fragment_ordinal(fragment_ordinal)
 }

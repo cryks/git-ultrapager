@@ -137,14 +137,84 @@ pub enum EscapeError {
 }
 
 impl AnsiStripper {
+    fn at_text_boundary(&self) -> bool {
+        self.state == State::Ground && self.utf8_pending.is_none()
+    }
+
+    pub(crate) fn plain_chunk<'a>(&self, input: &'a [u8]) -> Option<&'a str> {
+        if !self.at_text_boundary() {
+            return None;
+        }
+        unescaped_text(input, true)
+    }
+
+    /// 完結したUTF-8内のC1相当byteは必ず継続byteであり、単独の制御列開始にはならない。
+    /// 前chunkからの保留があれば、先頭byteで状態が変わり得るため省略しない。
+    fn passes_through(&self, input: &[u8]) -> bool {
+        self.at_text_boundary()
+            && memchr::memchr(0x1b, input).is_none()
+            && std::str::from_utf8(input).is_ok()
+    }
+
     /// control sequence を除いた byte を `output` の末尾へ追加する。
     ///
     /// LF、CR、tab を含む通常 byte の可視化は行わない。呼び出し側が改行を確定してから
     /// [`escape_interactive_bytes`] を適用する。`push_indexed`とは同じinstance上で混在させない。
     pub fn push(&mut self, input: &[u8], output: &mut Vec<u8>) {
-        let mut emit = |_: u64, byte| output.push(byte);
-        for &byte in input {
-            self.consume_indexed(0, byte, &mut emit);
+        self.push_runs(0, input, |_, run| output.extend_from_slice(run));
+    }
+
+    pub(crate) fn strip_or_borrow<'a>(
+        &mut self,
+        input: &'a [u8],
+        buffer: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        if self.passes_through(input) {
+            return input;
+        }
+        buffer.clear();
+        buffer.reserve(input.len());
+        self.push_filtered(0, input, |_, run| buffer.extend_from_slice(run));
+        buffer
+    }
+
+    /// 呼び出し元でoffset範囲を検証済みのchunkを、raw上で連続する可視部分ごとに通知する。
+    pub(crate) fn push_runs(&mut self, base: u64, input: &[u8], mut emit: impl FnMut(u64, &[u8])) {
+        if self.passes_through(input) {
+            emit(base, input);
+        } else {
+            self.push_filtered(base, input, emit);
+        }
+    }
+
+    fn push_filtered(&mut self, base: u64, input: &[u8], mut emit: impl FnMut(u64, &[u8])) {
+        // Chunk先頭の継続byteと末尾の未完scalarは状態機械に任せる。ESCの直後などで
+        // lead byteだけを消費した場合も、その継続byteをC1として再評価する必要がある。
+        let start = input
+            .iter()
+            .take(MAX_DEFERRED_OUTPUT_BYTES)
+            .take_while(|&b| (0x80..=0xbf).contains(b))
+            .count();
+        let end = std::str::from_utf8(&input[start..])
+            .map_or_else(|err| start + err.valid_up_to(), |_| input.len());
+        let mut index = 0;
+        while index < input.len() {
+            if self.at_text_boundary()
+                && (start..end).contains(&index)
+                && !(0x80..=0xbf).contains(&input[index])
+            {
+                let rest = &input[index..end];
+                let len = memchr::memchr(0x1b, rest).unwrap_or(rest.len());
+                if len > 0 {
+                    emit(base + index as u64, &rest[..len]);
+                    index += len;
+                    continue;
+                }
+            }
+            self.consume_indexed(base + index as u64, input[index], &mut |offset, byte| {
+                emit(offset, &[byte]);
+            });
+            index += 1;
         }
     }
 
@@ -478,6 +548,12 @@ impl StreamingInteractiveEscaper {
             .try_reserve(worst_added)
             .map_err(|_| EscapeError::Allocation { requested })?;
 
+        if self.pending.is_none()
+            && let Some(text) = unescaped_text(input, true)
+        {
+            output.push_str(text);
+            return Ok(input.len());
+        }
         let before = output.len();
         for &byte in input {
             self.push_byte(byte, output)?;
@@ -590,11 +666,30 @@ fn escape_bytes(input: &[u8], preserve_layout_controls: bool) -> String {
     }
 }
 
+pub(crate) fn unescaped_text(input: &[u8], preserve_layout_controls: bool) -> Option<&str> {
+    // UTF-8でC1制御文字を表す先頭byteは0xC2だけ。候補があればscalar単位の判定に戻す。
+    let special = input.iter().fold(false, |found, &byte| {
+        let layout = preserve_layout_controls && matches!(byte, b'\t' | b'\n');
+        found | (!layout && matches!(byte, 0..=0x1f | 0x7f | 0xc2))
+    });
+    if special {
+        None
+    } else {
+        std::str::from_utf8(input).ok()
+    }
+}
+
 fn escape_bytes_into(
     input: &[u8],
     preserve_layout_controls: bool,
     output: &mut String,
 ) -> Result<usize, EscapeError> {
+    if let Some(text) = unescaped_text(input, preserve_layout_controls) {
+        reserve_escape_capacity(output, text.len())?;
+        output.clear();
+        output.push_str(text);
+        return Ok(text.len());
+    }
     let escaped_len = escaped_bytes_len(input, preserve_layout_controls)?;
     reserve_escape_capacity(output, escaped_len)?;
     output.clear();
@@ -752,6 +847,29 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn contiguous_runs_preserve_offsets_across_partial_sequences() {
+        let input = b"plain\x1b[32mfoo\nbar\x1b[0m\xc2\x9b\x1b]0;hidden\nline\x07\xe2\x9b!\x9b31mend\xf0\x90";
+        for width in 1..=input.len() {
+            let mut runs = AnsiStripper::default();
+            let mut indexed = AnsiStripper::default();
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for (index, chunk) in input.chunks(width).enumerate() {
+                let base = (index * width) as u64;
+                runs.push_runs(base, chunk, |offset, run| {
+                    actual.extend((offset..).zip(run.iter().copied()));
+                });
+                indexed
+                    .push_indexed(base, chunk, |offset, byte| expected.push((offset, byte)))
+                    .unwrap();
+            }
+            runs.finish_indexed(|offset, byte| actual.push((offset, byte)));
+            indexed.finish_indexed(|offset, byte| expected.push((offset, byte)));
+            assert_eq!(actual, expected, "chunk width {width}");
+        }
+    }
 
     #[test]
     fn indexed_output_reports_originating_raw_offsets() {

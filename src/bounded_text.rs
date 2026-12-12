@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::document::{
     DocumentError, DocumentLineMetadata, DocumentLineMetadataReader, DocumentLineReader,
-    DocumentSnapshot,
+    DocumentSnapshot, PreparedLine,
 };
 use crate::large_line::{LargeLineError, LargeLineReadStep, LargeLineStats, LargeLineTextReader};
 use crate::model::LineId;
@@ -79,6 +79,7 @@ pub struct BoundedDocumentTextReader {
     eager_reader: DocumentLineReader,
     large_reader: LargeLineTextReader,
     streamed_text: String,
+    chunked_search: bool,
 }
 
 impl Default for BoundedDocumentTextReader {
@@ -88,6 +89,7 @@ impl Default for BoundedDocumentTextReader {
             eager_reader: DocumentLineReader::new(),
             large_reader: LargeLineTextReader::new(),
             streamed_text: String::new(),
+            chunked_search: false,
         }
     }
 }
@@ -99,12 +101,20 @@ impl BoundedDocumentTextReader {
         Self::default()
     }
 
+    /// 検索workerでは表示unitを使わず、ANSIだけの入力でも64 KiBごとに世代を確認する。
+    pub(crate) fn for_search() -> Self {
+        Self {
+            chunked_search: true,
+            ..Self::default()
+        }
+    }
+
     /// 1 logical lineを表示byte上限内で復元する。
     ///
     /// `max_display_bytes`を越えるrecordはmetadataだけで`Oversized`になる。Raw長が固定の1 MiB以内なら
     /// eager decoderを使い、それを越えるraw rangeは64 KiB stepのstreaming decoderへ切り替える。
-    /// Predicateはmetadata/raw I/Oの前、eager decodeの後、およびstreamingの各`Progress`/`Unit`後に
-    /// 評価する。`Cancelled`では途中bufferのborrowを返さない。
+    /// Predicateはmetadata/raw I/Oの前、eager decodeの後、streamingの各`Progress`/`Unit`後
+    /// （検索用readerでは各raw chunk後）に評価する。`Cancelled`では途中bufferのborrowを返さない。
     pub fn read<'reader, Cancel: Fn() -> bool + ?Sized>(
         &'reader mut self,
         document: &DocumentSnapshot,
@@ -115,10 +125,20 @@ impl BoundedDocumentTextReader {
         if cancelled() {
             return Ok(BoundedTextRead::Cancelled);
         }
-        let metadata = self
+        let line = self
             .metadata_reader
-            .read(document, line_id)?
+            .prepare(document, line_id)?
             .ok_or(BoundedTextError::MissingLine { line_id })?;
+        self.read_prepared(&line, max_display_bytes, cancelled)
+    }
+
+    pub(crate) fn read_prepared<'reader, Cancel: Fn() -> bool + ?Sized>(
+        &'reader mut self,
+        line: &PreparedLine<'_>,
+        max_display_bytes: usize,
+        cancelled: &Cancel,
+    ) -> Result<BoundedTextRead<'reader>, BoundedTextError> {
+        let metadata = line.metadata();
         if metadata.display_len.exceeds(max_display_bytes) {
             return Ok(BoundedTextRead::Oversized { metadata });
         }
@@ -129,9 +149,9 @@ impl BoundedDocumentTextReader {
         let raw_exceeds =
             u64::try_from(MAX_EAGER_TEXT_RAW_BYTES).map_or(true, |limit| metadata.raw_len > limit);
         if raw_exceeds {
-            self.read_streaming(document, metadata, max_display_bytes, cancelled)
+            self.read_streaming(line.document(), metadata, max_display_bytes, cancelled)
         } else {
-            self.read_eager(document, metadata, cancelled)
+            self.read_eager(line, cancelled)
         }
     }
 
@@ -143,15 +163,11 @@ impl BoundedDocumentTextReader {
 
     fn read_eager<'reader, Cancel: Fn() -> bool + ?Sized>(
         &'reader mut self,
-        document: &DocumentSnapshot,
-        metadata: DocumentLineMetadata,
+        prepared: &PreparedLine<'_>,
         cancelled: &Cancel,
     ) -> Result<BoundedTextRead<'reader>, BoundedTextError> {
-        let line = self.eager_reader.read(document, metadata.id)?.ok_or(
-            BoundedTextError::MissingLine {
-                line_id: metadata.id,
-            },
-        )?;
+        let metadata = prepared.metadata();
+        let line = self.eager_reader.read_prepared(prepared)?;
         if cancelled() {
             return Ok(BoundedTextRead::Cancelled);
         }
@@ -197,45 +213,46 @@ impl BoundedDocumentTextReader {
         }
 
         loop {
-            let step = self.large_reader.next_step()?;
-            if cancelled() {
-                return Ok(BoundedTextRead::Cancelled);
-            }
-            match step {
-                LargeLineReadStep::Unit(unit) => {
-                    let actual_start = unit.logical_range.start;
-                    let actual_end = unit.logical_range.end;
-                    if actual_start != self.streamed_text.len()
-                        || actual_end != actual_start.saturating_add(unit.text.len())
-                    {
-                        return Err(BoundedTextError::NonContiguousRange {
-                            line_id: metadata.id,
-                            expected_start: self.streamed_text.len(),
-                            actual_start,
-                            actual_end,
-                        });
-                    }
-                    let new_len = self
-                        .streamed_text
-                        .len()
-                        .checked_add(unit.text.len())
-                        .ok_or(BoundedTextError::DisplayLengthMismatch {
-                            line_id: metadata.id,
-                            expected,
-                            actual: usize::MAX,
-                        })?;
-                    if new_len > expected || new_len > max_display_bytes {
-                        return Err(BoundedTextError::DisplayLengthMismatch {
-                            line_id: metadata.id,
-                            expected,
-                            actual: new_len,
-                        });
-                    }
-                    self.streamed_text.push_str(unit.text);
+            let text = if self.chunked_search {
+                let chunk = self.large_reader.next_decoded_chunk()?;
+                if cancelled() {
+                    return Ok(BoundedTextRead::Cancelled);
                 }
-                LargeLineReadStep::Progress => {}
-                LargeLineReadStep::End => break,
+                let Some(text) = chunk else { break };
+                text
+            } else {
+                let step = self.large_reader.next_step()?;
+                if cancelled() {
+                    return Ok(BoundedTextRead::Cancelled);
+                }
+                let unit = match step {
+                    LargeLineReadStep::Unit(unit) => unit,
+                    LargeLineReadStep::Progress => continue,
+                    LargeLineReadStep::End => break,
+                };
+                let actual_start = unit.logical_range.start;
+                let actual_end = unit.logical_range.end;
+                if actual_start != self.streamed_text.len()
+                    || actual_end != actual_start.saturating_add(unit.text.len())
+                {
+                    return Err(BoundedTextError::NonContiguousRange {
+                        line_id: metadata.id,
+                        expected_start: self.streamed_text.len(),
+                        actual_start,
+                        actual_end,
+                    });
+                }
+                unit.text
+            };
+            let new_len = self.streamed_text.len().saturating_add(text.len());
+            if new_len > expected {
+                return Err(BoundedTextError::DisplayLengthMismatch {
+                    line_id: metadata.id,
+                    expected,
+                    actual: new_len,
+                });
             }
+            self.streamed_text.push_str(text);
         }
 
         validate_display_length(metadata, self.streamed_text.len())?;

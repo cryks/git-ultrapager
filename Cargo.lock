@@ -511,6 +511,7 @@ dependencies = [
  "crossterm",
  "insta",
  "lru",
+ "memchr",
  "portable-pty",
  "pretty_assertions",
  "proptest",

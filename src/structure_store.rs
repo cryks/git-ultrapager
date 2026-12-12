@@ -761,7 +761,6 @@ impl StructureBuilder {
         object_id: Option<String>,
         start: LineId,
     ) -> Result<CommitId, StructureStoreError> {
-        self.ensure_healthy()?;
         self.validate_current_overlays()?;
         if let Some(hunk) = self.open_hunk.as_ref() {
             return Err(open_child("begin commit", "hunk", hunk.id.get()));
@@ -810,7 +809,6 @@ impl StructureBuilder {
         mode: FileMode,
         start: LineId,
     ) -> Result<FileId, StructureStoreError> {
-        self.ensure_healthy()?;
         self.validate_current_overlays()?;
         if let Some(hunk) = self.open_hunk.as_ref() {
             return Err(open_child("begin file", "hunk", hunk.id.get()));
@@ -897,7 +895,6 @@ impl StructureBuilder {
         old_range: Option<SourceRange>,
         new_range: Option<SourceRange>,
     ) -> Result<HunkId, StructureStoreError> {
-        self.ensure_healthy()?;
         self.validate_current_overlays()?;
         if let Some(hunk) = self.open_hunk.as_ref() {
             return Err(open_child("begin hunk", "hunk", hunk.id.get()));
@@ -966,7 +963,6 @@ impl StructureBuilder {
 
     /// Open hunkを閉じ、fixed tableへ1 recordとしてappendする。
     pub fn finish_hunk(&mut self, end_exclusive: u64) -> Result<HunkId, StructureStoreError> {
-        self.ensure_healthy()?;
         self.validate_current_overlays()?;
         let hunk = self
             .open_hunk
@@ -994,7 +990,6 @@ impl StructureBuilder {
 
     /// Open fileを閉じ、line boundsを含むfixed recordを1件appendする。
     pub fn finish_file(&mut self, end_exclusive: u64) -> Result<FileId, StructureStoreError> {
-        self.ensure_healthy()?;
         self.validate_current_overlays()?;
         if let Some(hunk) = self.open_hunk.as_ref() {
             return Err(open_child("finish file", "hunk", hunk.id.get()));
@@ -1037,7 +1032,6 @@ impl StructureBuilder {
 
     /// Open commitを閉じ、object IDとsubjectをblob arenaへ移してfixed tableへappendする。
     pub fn finish_commit(&mut self, end_exclusive: u64) -> Result<CommitId, StructureStoreError> {
-        self.ensure_healthy()?;
         self.validate_current_overlays()?;
         if let Some(hunk) = self.open_hunk.as_ref() {
             return Err(open_child("finish commit", "hunk", hunk.id.get()));
@@ -1082,18 +1076,11 @@ impl StructureBuilder {
 
     /// Table high-water markと最大3件のopen overlayを固定する。
     pub fn snapshot(&self) -> Result<StructureSnapshot, StructureStoreError> {
-        self.ensure_healthy()?;
-        let commit_high_water = self.commits.len()?;
-        let file_high_water = self.files.len()?;
-        let hunk_high_water = self.hunks.len()?;
-        validate_open_overlay(
-            commit_high_water,
-            file_high_water,
-            hunk_high_water,
-            self.open_commit.as_deref(),
-            self.open_file.as_deref(),
-            self.open_hunk.as_deref(),
-        )?;
+        let StructureCounts {
+            commits: commit_high_water,
+            files: file_high_water,
+            hunks: hunk_high_water,
+        } = self.validate_current_overlays()?;
         Ok(StructureSnapshot {
             commits: self.commits.clone(),
             files: self.files.clone(),
@@ -1135,7 +1122,8 @@ impl StructureBuilder {
         }
     }
 
-    fn validate_current_overlays(&self) -> Result<(), StructureStoreError> {
+    pub(crate) fn validate_current_overlays(&self) -> Result<StructureCounts, StructureStoreError> {
+        self.ensure_healthy()?;
         let commit_high_water = self.commits.len()?;
         let file_high_water = self.files.len()?;
         let hunk_high_water = self.hunks.len()?;
@@ -1146,7 +1134,13 @@ impl StructureBuilder {
             self.open_commit.as_deref(),
             self.open_file.as_deref(),
             self.open_hunk.as_deref(),
-        )
+        )?;
+        visible_count(commit_high_water, self.open_commit.is_some(), "commit")?;
+        Ok(StructureCounts {
+            commits: commit_high_water,
+            files: file_high_water,
+            hunks: hunk_high_water,
+        })
     }
 
     fn append_or_poison_hunk(&mut self, record: &HunkRecord) -> Result<u64, StructureStoreError> {

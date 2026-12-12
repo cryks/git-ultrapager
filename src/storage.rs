@@ -477,7 +477,7 @@ impl StructuralStorage {
 /// recordごとではなくextentごとに1 entryだけを保持する。
 pub struct SpillTable<R: FixedRecord> {
     storage: StructuralStorage,
-    inner: Arc<RwLock<SpillTableInner>>,
+    inner: Arc<SpillTableInner>,
     record_size: usize,
     records_per_page: usize,
     records_per_extent: u64,
@@ -486,10 +486,16 @@ pub struct SpillTable<R: FixedRecord> {
 }
 
 struct SpillTableInner {
+    // 親子 ID の検証では行ごとに複数の table の件数だけを読む。書き手は pages の
+    // 排他中、RAM へのコピーか disk への書き込みが成功した時点でだけ件数を公開する。
+    published_len: AtomicU64,
+    pages: RwLock<RecordPages>,
+}
+
+struct RecordPages {
     ram_pages: Vec<RamRecordPage>,
     ram_records: u64,
     disk: Option<DiskRecordState>,
-    len: u64,
     encode_buffer: Vec<u8>,
     _container_charge: BudgetCharge,
 }
@@ -552,21 +558,23 @@ impl<R: FixedRecord> SpillTable<R> {
         let records_per_extent = (extent_bytes / record_size_u64).max(1);
 
         let control_bytes = record_size
-            .saturating_add(size_of::<RwLock<SpillTableInner>>())
+            .saturating_add(size_of::<SpillTableInner>())
             .saturating_add(2 * size_of::<usize>());
         let container_charge = storage.inner.budget.reserve_directory(control_bytes)?;
         let mut encode_buffer = fallible_zeroed(record_size)?;
         encode_buffer.fill(0);
         Ok(Self {
             storage,
-            inner: Arc::new(RwLock::new(SpillTableInner {
-                ram_pages: Vec::new(),
-                ram_records: 0,
-                disk: None,
-                len: 0,
-                encode_buffer,
-                _container_charge: container_charge,
-            })),
+            inner: Arc::new(SpillTableInner {
+                published_len: AtomicU64::new(0),
+                pages: RwLock::new(RecordPages {
+                    ram_pages: Vec::new(),
+                    ram_records: 0,
+                    disk: None,
+                    encode_buffer,
+                    _container_charge: container_charge,
+                }),
+            }),
             record_size,
             records_per_page,
             records_per_extent,
@@ -577,15 +585,16 @@ impl<R: FixedRecord> SpillTable<R> {
 
     /// Recordを末尾へ追加し、0始まりのstable indexを返す。
     pub fn append(&self, record: &R) -> Result<u64, StorageError> {
-        let mut inner = self.inner.write().map_err(|_| StorageError::LockPoisoned {
-            resource: "record table",
-        })?;
+        let mut inner = self
+            .inner
+            .pages
+            .write()
+            .map_err(|_| StorageError::LockPoisoned {
+                resource: "record table",
+            })?;
         record.encode(&mut inner.encode_buffer)?;
-        let index = inner.len;
-        let next_len = inner
-            .len
-            .checked_add(1)
-            .ok_or(StorageError::OffsetOverflow)?;
+        let index = self.inner.published_len.load(Ordering::Relaxed);
+        let next_len = index.checked_add(1).ok_or(StorageError::OffsetOverflow)?;
 
         let ram_plan = if inner.disk.is_none() {
             let (needs_page, current_page_records) = match inner.ram_pages.last() {
@@ -623,15 +632,14 @@ impl<R: FixedRecord> SpillTable<R> {
             && plan.needs_page
             && !self.try_allocate_ram_page(&mut inner)?
         {
-            self.allocate_disk_extent(&mut inner)?;
+            self.allocate_disk_extent(&mut inner, index)?;
         }
 
         if inner.disk.is_none() {
             let plan = ram_plan.ok_or(StorageError::OffsetOverflow)?;
-            let SpillTableInner {
+            let RecordPages {
                 ram_pages,
                 ram_records,
-                len,
                 encode_buffer,
                 ..
             } = &mut *inner;
@@ -645,7 +653,7 @@ impl<R: FixedRecord> SpillTable<R> {
             destination.copy_from_slice(encode_buffer);
             page.records = plan.next_page_records;
             *ram_records = plan.next_ram_records;
-            *len = next_len;
+            self.inner.published_len.store(next_len, Ordering::Release);
             return Ok(index);
         }
 
@@ -655,7 +663,7 @@ impl<R: FixedRecord> SpillTable<R> {
                 .is_none_or(|extent| extent.records >= self.records_per_extent)
         });
         if needs_extent {
-            self.allocate_disk_extent(&mut inner)?;
+            self.allocate_disk_extent(&mut inner, index)?;
         }
         let (file, offset, next_extent_records) = {
             let disk = inner
@@ -690,7 +698,7 @@ impl<R: FixedRecord> SpillTable<R> {
         if let Some(extent) = inner.disk.as_mut().and_then(|disk| disk.extents.last_mut()) {
             extent.records = next_extent_records;
         }
-        inner.len = next_len;
+        self.inner.published_len.store(next_len, Ordering::Release);
         Ok(index)
     }
 
@@ -712,10 +720,14 @@ impl<R: FixedRecord> SpillTable<R> {
         index: u64,
         buffer: &mut Vec<u8>,
     ) -> Result<Option<R>, StorageError> {
-        let inner = self.inner.read().map_err(|_| StorageError::LockPoisoned {
-            resource: "record table",
-        })?;
-        if index >= inner.len {
+        let inner = self
+            .inner
+            .pages
+            .read()
+            .map_err(|_| StorageError::LockPoisoned {
+                resource: "record table",
+            })?;
+        if index >= self.inner.published_len.load(Ordering::Relaxed) {
             return Ok(None);
         }
         if index < inner.ram_records {
@@ -770,10 +782,12 @@ impl<R: FixedRecord> SpillTable<R> {
 
     /// Append済みrecord数を返す。
     pub fn len(&self) -> Result<u64, StorageError> {
-        let inner = self.inner.read().map_err(|_| StorageError::LockPoisoned {
-            resource: "record table",
-        })?;
-        Ok(inner.len)
+        if self.inner.pages.is_poisoned() {
+            return Err(StorageError::LockPoisoned {
+                resource: "record table",
+            });
+        }
+        Ok(self.inner.published_len.load(Ordering::Acquire))
     }
 
     /// Recordが1件もないかを返す。
@@ -783,13 +797,17 @@ impl<R: FixedRecord> SpillTable<R> {
 
     /// RAM枠を超え、1件以上をspill領域へ割り当てたかを返す。
     pub fn is_spilled(&self) -> Result<bool, StorageError> {
-        let inner = self.inner.read().map_err(|_| StorageError::LockPoisoned {
-            resource: "record table",
-        })?;
+        let inner = self
+            .inner
+            .pages
+            .read()
+            .map_err(|_| StorageError::LockPoisoned {
+                resource: "record table",
+            })?;
         Ok(inner.disk.is_some())
     }
 
-    fn try_allocate_ram_page(&self, inner: &mut SpillTableInner) -> Result<bool, StorageError> {
+    fn try_allocate_ram_page(&self, inner: &mut RecordPages) -> Result<bool, StorageError> {
         let next_page_count = inner
             .ram_pages
             .len()
@@ -824,7 +842,11 @@ impl<R: FixedRecord> SpillTable<R> {
         Ok(true)
     }
 
-    fn allocate_disk_extent(&self, inner: &mut SpillTableInner) -> Result<(), StorageError> {
+    fn allocate_disk_extent(
+        &self,
+        inner: &mut RecordPages,
+        first_index: u64,
+    ) -> Result<(), StorageError> {
         // Offset overflowはdirectory ledgerやVec capacityを変更する前に判定する。Guardを保持して
         // directoryを確保し終えてからcommitするため、並行tableのregionも重ならない。
         let prepared = self.storage.prepare_disk_region(self.extent_bytes)?;
@@ -843,7 +865,7 @@ impl<R: FixedRecord> SpillTable<R> {
                 let (file, file_offset) = prepared.commit();
                 debug_assert!(Arc::ptr_eq(&disk.file, &file));
                 disk.extents.push(DiskExtent {
-                    first_index: inner.len,
+                    first_index,
                     file_offset,
                     records: 0,
                     _directory_charge: directory_charge,
@@ -858,7 +880,7 @@ impl<R: FixedRecord> SpillTable<R> {
                     })?;
                 let (file, file_offset) = prepared.commit();
                 extents.push(DiskExtent {
-                    first_index: inner.len,
+                    first_index,
                     file_offset,
                     records: 0,
                     _directory_charge: directory_charge,
@@ -1302,6 +1324,7 @@ mod tests {
                 tag: 11,
             })
             .unwrap();
+        assert_eq!(clone.len().unwrap(), 1);
         assert_eq!(
             clone.get(0).unwrap(),
             Some(TestRecord {
@@ -1462,7 +1485,7 @@ mod tests {
             assert_eq!(table.get(ordinal).unwrap().unwrap().ordinal, ordinal);
         }
 
-        let inner = table.inner.read().unwrap();
+        let inner = table.inner.pages.read().unwrap();
         let extents = &inner.disk.as_ref().unwrap().extents;
         assert_eq!(extents.len(), 4);
         assert!(
@@ -1503,8 +1526,28 @@ mod tests {
         assert_eq!(first.get(1).unwrap().unwrap().ordinal, 33);
         assert_eq!(second.get(0).unwrap().unwrap().ordinal, 22);
         assert_eq!(blobs.read(blob).unwrap(), b"between table extents");
-        let first_file = Arc::clone(&first.inner.read().unwrap().disk.as_ref().unwrap().file);
-        let second_file = Arc::clone(&second.inner.read().unwrap().disk.as_ref().unwrap().file);
+        let first_file = Arc::clone(
+            &first
+                .inner
+                .pages
+                .read()
+                .unwrap()
+                .disk
+                .as_ref()
+                .unwrap()
+                .file,
+        );
+        let second_file = Arc::clone(
+            &second
+                .inner
+                .pages
+                .read()
+                .unwrap()
+                .disk
+                .as_ref()
+                .unwrap()
+                .file,
+        );
         assert!(Arc::ptr_eq(&first_file, &second_file));
     }
 
@@ -1585,9 +1628,9 @@ mod tests {
         let storage = StructuralStorage::with_config(tiny_config()).unwrap();
         let table = storage.table::<TestRecord>().unwrap();
         table.append(&TestRecord { ordinal: 1, tag: 1 }).unwrap();
+        table.inner.published_len.store(u64::MAX, Ordering::Relaxed);
         let (before_bytes, before_records, before_ram_records) = {
-            let mut inner = table.inner.write().unwrap();
-            inner.len = u64::MAX;
+            let inner = table.inner.pages.read().unwrap();
             (
                 inner.ram_pages[0].bytes.clone(),
                 inner.ram_pages[0].records,
@@ -1599,7 +1642,7 @@ mod tests {
             table.append(&TestRecord { ordinal: 2, tag: 2 }),
             Err(StorageError::OffsetOverflow)
         ));
-        let inner = table.inner.read().unwrap();
+        let inner = table.inner.pages.read().unwrap();
         assert_eq!(inner.ram_pages[0].bytes, before_bytes);
         assert_eq!(inner.ram_pages[0].records, before_records);
         assert_eq!(inner.ram_records, before_ram_records);
@@ -1609,7 +1652,7 @@ mod tests {
     fn ram_counter_overflow_is_detected_before_allocating_an_empty_page() {
         let storage = StructuralStorage::with_config(tiny_config()).unwrap();
         let table = storage.table::<TestRecord>().unwrap();
-        table.inner.write().unwrap().ram_records = u64::MAX;
+        table.inner.pages.write().unwrap().ram_records = u64::MAX;
         let resident_before = storage.resident_bytes().unwrap();
 
         assert!(matches!(
@@ -1617,9 +1660,9 @@ mod tests {
             Err(StorageError::OffsetOverflow)
         ));
 
-        let inner = table.inner.read().unwrap();
+        let inner = table.inner.pages.read().unwrap();
         assert!(inner.ram_pages.is_empty());
-        assert_eq!(inner.len, 0);
+        assert_eq!(table.len().unwrap(), 0);
         assert_eq!(storage.resident_bytes().unwrap(), resident_before);
     }
 
@@ -1635,7 +1678,8 @@ mod tests {
             table.append(&TestRecord { ordinal: 1, tag: 1 }),
             Err(StorageError::OffsetOverflow)
         ));
-        assert!(table.inner.read().unwrap().disk.is_none());
+        assert!(table.inner.pages.read().unwrap().disk.is_none());
+        assert!(table.is_empty().unwrap());
         assert_eq!(storage.resident_bytes().unwrap(), resident_before);
 
         assert!(matches!(

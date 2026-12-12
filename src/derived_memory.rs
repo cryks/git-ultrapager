@@ -108,7 +108,31 @@ pub enum DerivedMemoryError {
 
 #[derive(Debug, Default)]
 struct LedgerState {
+    workspace_limit: Option<usize>,
+    workspace_exhausted: bool,
     reserved: [usize; POOL_COUNT],
+}
+
+impl LedgerState {
+    fn checked_growth(
+        &mut self,
+        pool: DerivedMemoryPool,
+        bytes: usize,
+    ) -> Result<usize, DerivedMemoryError> {
+        let current = self.reserved[pool.index()];
+        if pool == DerivedMemoryPool::DecorationWorkspace
+            && let Some(limit) = self.workspace_limit
+            && bytes > limit - current
+        {
+            self.workspace_exhausted = true;
+            return Err(DerivedMemoryError::LimitExceeded {
+                pool,
+                requested: bytes,
+                available: limit - current,
+            });
+        }
+        checked_pool_reservation(current, pool, bytes)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -136,6 +160,28 @@ pub struct DerivedMemoryLedger {
 }
 
 impl DerivedMemoryLedger {
+    /// 親で先に確保した一時領域を並列数で分割する。各区間の result 上限は
+    /// 同じ分割数を使って DecorationBuilder が確保前に判定する。
+    pub(crate) fn for_workspace_partition(workspace: &DerivedMemoryLease, count: usize) -> Self {
+        debug_assert_eq!(workspace.pool(), DerivedMemoryPool::DecorationWorkspace);
+        let limit = workspace.bytes() / count;
+        let ledger = Self::new();
+        ledger.core.lock().workspace_limit = Some(limit);
+        ledger
+    }
+
+    /// 文法の先読みでは確保できないと警告なしで推定を省く場合がある。
+    /// 小さい分割枠が判定を変えた可能性は、lease が返った後にも残す。
+    pub(crate) fn workspace_exhausted(&self) -> bool {
+        self.core.lock().workspace_exhausted
+    }
+
+    pub(crate) fn workspace_available(&self) -> usize {
+        let state = self.core.lock();
+        let pool = DerivedMemoryPool::DecorationWorkspace;
+        state.workspace_limit.unwrap_or_else(|| pool.limit_bytes()) - state.reserved[pool.index()]
+    }
+
     /// 使用量0の固定 partition を作る。
     #[must_use]
     pub fn new() -> Self {
@@ -153,7 +199,7 @@ impl DerivedMemoryLedger {
     ) -> Result<DerivedMemoryLease, DerivedMemoryError> {
         let mut state = self.core.lock();
         let index = pool.index();
-        let next = checked_pool_reservation(state.reserved[index], pool, bytes)?;
+        let next = state.checked_growth(pool, bytes)?;
         state.reserved[index] = next;
         drop(state);
         Ok(DerivedMemoryLease {
@@ -212,8 +258,7 @@ impl DerivedMemoryLedger {
                 operation: "subtracting a transfer source pool",
             },
         )?;
-        let next_destination_pool =
-            checked_pool_reservation(state.reserved[destination_index], destination.pool, bytes)?;
+        let next_destination_pool = state.checked_growth(destination.pool, bytes)?;
 
         state.reserved[source_index] = next_source_pool;
         state.reserved[destination_index] = next_destination_pool;
@@ -332,7 +377,7 @@ impl DerivedMemoryLease {
                 })?;
         let mut state = self.core.lock();
         let index = self.pool.index();
-        let next_pool = checked_pool_reservation(state.reserved[index], self.pool, bytes)?;
+        let next_pool = state.checked_growth(self.pool, bytes)?;
         state.reserved[index] = next_pool;
         self.bytes = next_lease;
         Ok(())
@@ -377,8 +422,7 @@ impl DerivedMemoryLease {
                 operation: "reclassifying a source pool",
             },
         )?;
-        let next_destination =
-            checked_pool_reservation(state.reserved[destination_index], pool, self.bytes)?;
+        let next_destination = state.checked_growth(pool, self.bytes)?;
 
         state.reserved[source_index] = next_source;
         state.reserved[destination_index] = next_destination;
@@ -389,6 +433,9 @@ impl DerivedMemoryLease {
 
 impl Drop for DerivedMemoryLease {
     fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
         let mut state = self.core.lock();
         let index = self.pool.index();
         // `bytes` と pool 使用量は private API の同じ critical section だけで更新する。Unwind 中に
@@ -457,6 +504,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn partition_remembers_workspace_denial_after_temporary_leases_drop() {
+        let parent = DerivedMemoryLedger::new();
+        let pool = DerivedMemoryPool::DecorationWorkspace;
+        let workspace = parent.reserve(pool, 1024).unwrap();
+        let left = DerivedMemoryLedger::for_workspace_partition(&workspace, 2);
+        let right = DerivedMemoryLedger::for_workspace_partition(&workspace, 2);
+        let mut live = left.reserve(pool, 512).unwrap();
+        assert!(live.reserve(1).is_err());
+        drop(live);
+        assert!(left.workspace_exhausted());
+        assert!(!right.workspace_exhausted());
+        assert_eq!(left.snapshot().reserved_bytes(pool), 0);
+        assert_eq!(parent.snapshot().reserved_bytes(pool), 1024);
+        let mut output = right
+            .reserve(DerivedMemoryPool::NextDecoration, 513)
+            .unwrap();
+        assert!(output.reclassify(pool).is_err());
+        assert!(right.workspace_exhausted());
+        assert_eq!(output.pool(), DerivedMemoryPool::NextDecoration);
+        drop((output, left, right, workspace));
+        assert_eq!(parent.snapshot().total_reserved_bytes(), Some(0));
+    }
 
     #[test]
     fn fixed_partition_is_exactly_256_mib() {

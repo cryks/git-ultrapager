@@ -834,7 +834,7 @@ impl<'document> DocumentSearchSource<'document> {
     fn new(document: &'document DocumentSnapshot) -> Self {
         Self {
             document,
-            bounded_reader: BoundedDocumentTextReader::new(),
+            bounded_reader: BoundedDocumentTextReader::for_search(),
         }
     }
 }
@@ -1296,6 +1296,24 @@ mod tests {
                     > u64::try_from(MAX_EAGER_TEXT_RAW_BYTES).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn search_reassembles_utf8_and_ansi_across_raw_chunk_boundaries() {
+        let mut input = vec![b'a'; CHUNKED_LINE_RAW_BYTES - 1];
+        input.extend_from_slice("界e\u{301}".as_bytes());
+        input.resize(CHUNKED_LINE_RAW_BYTES * 2 - 1, b'b');
+        input.extend_from_slice(b"\x1b[31m\xff\t\x1b[0m");
+        input.resize(MAX_EAGER_TEXT_RAW_BYTES + 1, b'c');
+        input.extend_from_slice(b"\r\n");
+        let document = crate::parser::parse_bytes(&input).unwrap();
+        let mut source = DocumentSearchSource::new(&document);
+        let SearchLineRead::Searchable(line) = source.read_line(0, &|| false).unwrap() else {
+            panic!("expected searchable text");
+        };
+        let mut reader = crate::document::DocumentLineReader::new();
+        let expected = reader.read(&document, line.id).unwrap().unwrap();
+        assert_eq!(line.text, expected.text);
     }
 
     #[test]

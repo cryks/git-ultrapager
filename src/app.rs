@@ -35,12 +35,13 @@ use crate::state::{AppState, Effect, Event as StateEvent};
 use crate::storage::StructuralStorage;
 use crate::structure_store::{StructureMetadataReader, StructureStoreError};
 use crate::terminal::{SignalEvent, SignalWatcher, TerminalError, TerminalSession};
-use crate::theme::{Theme, detect_color_level};
+use crate::theme::{SemanticRole, Theme, detect_color_level};
 use crate::ui::FrameLoader;
 
 const READ_CHUNK_BYTES: usize = 32 * 1024;
 const AUTO_PROBE_TIME: Duration = Duration::from_millis(100);
 const EVENT_POLL_TIME: Duration = Duration::from_millis(16);
+const INPUT_SLICE: Duration = Duration::from_millis(4);
 const DOCUMENT_PUBLISH_TIME: Duration = Duration::from_millis(33);
 const DEFAULT_TERMINAL_WIDTH: u16 = 80;
 const DEFAULT_TERMINAL_HEIGHT: u16 = 24;
@@ -302,7 +303,7 @@ struct InteractiveGuards {
 fn run_interactive(
     cli: &Cli,
     mut parser: GitParser,
-    mut reader: ReaderRuntime,
+    reader: ReaderRuntime,
     mut eof: bool,
     terminal: TerminalSession,
     signals: SignalWatcher,
@@ -333,20 +334,18 @@ fn run_interactive(
     let mut frame_loader = FrameLoader::new();
     let search = SearchWorker::spawn().context("failed to spawn search worker")?;
     let file_filter = FileFilterWorker::spawn().context("failed to spawn file-filter worker")?;
-    let decorations_worker = DecorationWorker::spawn(Arc::clone(&derived_memory))
-        .context("failed to spawn decoration worker")?;
-    let mut decoration_generation = 0_u64;
+    let mut highlighting = Highlighting {
+        worker: DecorationWorker::spawn(Arc::clone(&derived_memory))
+            .context("failed to spawn decoration worker")?,
+        generation: 0,
+        submitted: None,
+    };
     let mut decorations = AppliedDecorationSet::empty(&derived_memory)
         .context("failed to initialize applied decoration memory")?;
     let mut redraw = true;
     let mut document_dirty = false;
     let mut last_document_publish = Instant::now();
-    submit_decorations(
-        &decorations_worker,
-        &mut decoration_generation,
-        &mut state,
-        &theme,
-    )?;
+    highlighting.submit(&mut state, &theme, &reader)?;
 
     loop {
         if let Some(code) = drain_signals(&guards.signals, &mut guards.terminal, &mut redraw)? {
@@ -354,8 +353,12 @@ fn run_interactive(
             return Ok(ExitCode::from(code));
         }
 
-        document_dirty |= drain_reader_updates(&mut reader, &mut parser, &mut eof)?;
-        if document_dirty && (eof || last_document_publish.elapsed() >= DOCUMENT_PUBLISH_TIME) {
+        let received = drain_reader_updates(&reader, &mut parser, &mut eof, INPUT_SLICE)?;
+        document_dirty |= received;
+        let publishing =
+            document_dirty && (eof || last_document_publish.elapsed() >= DOCUMENT_PUBLISH_TIME);
+        let replacing_colors = publishing && !decorations.is_empty();
+        if publishing {
             let document = Arc::new(
                 parser
                     .snapshot()
@@ -383,12 +386,7 @@ fn run_interactive(
                 guards.terminal.restore().map_err(anyhow::Error::new)?;
                 return Ok(ExitCode::from(code));
             }
-            submit_decorations(
-                &decorations_worker,
-                &mut decoration_generation,
-                &mut state,
-                &theme,
-            )?;
+            highlighting.submit(&mut state, &theme, &reader)?;
         }
 
         while let Ok(worker_event) = search.responses.try_recv() {
@@ -433,12 +431,7 @@ fn run_interactive(
                 return Ok(ExitCode::from(code));
             }
             if viewport_hunk(&state) != previous_hunk {
-                submit_decorations(
-                    &decorations_worker,
-                    &mut decoration_generation,
-                    &mut state,
-                    &theme,
-                )?;
+                highlighting.submit(&mut state, &theme, &reader)?;
             }
         }
 
@@ -479,9 +472,26 @@ fn run_interactive(
             }
         }
 
-        while let Ok(response) = decorations_worker.responses().try_recv() {
-            if response.generation != decoration_generation {
+        // 端末の poll は worker の完了では起きない。入力の続きがあれば解析に戻るが、
+        // snapshot 更新のたびに色が消えるのを避けるため、差し替え時は先行結果を待つ。
+        let reading = !eof && (received || !reader.events.is_empty());
+        let awaiting_color = !redraw
+            && !reading
+            && highlighting
+                .submitted
+                .is_some_and(|start| start.elapsed() < EVENT_POLL_TIME);
+        let responses = highlighting.worker.responses();
+        let first = if awaiting_color || replacing_colors {
+            responses.recv_timeout(Duration::from_millis(1)).ok()
+        } else {
+            None
+        };
+        for response in first.into_iter().chain(responses.try_iter()) {
+            if response.generation != highlighting.generation {
                 continue;
+            }
+            if response.complete {
+                highlighting.submitted = None;
             }
             let message = match response.result {
                 Ok(result) => {
@@ -503,7 +513,11 @@ fn run_interactive(
             redraw = true;
         }
 
-        let timeout = if redraw {
+        // crossterm の use-dev-tty は待ち時間がゼロだと tty の読み取り自体を省く。
+        // stdin が途切れない間もキーを受け取れるよう、短い正の時間を渡す。
+        let timeout = if reading || awaiting_color {
+            Duration::from_micros(10)
+        } else if redraw {
             Duration::ZERO
         } else {
             EVENT_POLL_TIME
@@ -531,19 +545,13 @@ fn run_interactive(
             // 実行中のfull scanを移動のたびにcancelすると、priority setだけが入れ替わり続けて
             // 同じ画面の別hunkから装飾が消える。Current scanを完了させ、full resultがbudgetで
             // 覆えなかったhunkへ移動した場合だけ次のpriority requestを開始する。
-            let decoration_scan_pending = state.background_status() == Some("highlighting…");
             if should_submit_decorations(
                 state.whitespace() != previous_whitespace,
-                decoration_scan_pending,
+                highlighting.submitted.is_some(),
                 viewport_hunk(&state) != previous_hunk,
                 viewport_hunk_has_applied_decorations(&state, &decorations),
             ) {
-                submit_decorations(
-                    &decorations_worker,
-                    &mut decoration_generation,
-                    &mut state,
-                    &theme,
-                )?;
+                highlighting.submit(&mut state, &theme, &reader)?;
             }
         }
 
@@ -565,29 +573,50 @@ fn run_interactive(
     }
 }
 
-fn submit_decorations(
-    worker: &DecorationWorker,
-    generation: &mut u64,
-    state: &mut AppState,
-    theme: &Theme,
-) -> Result<()> {
-    *generation = generation.wrapping_add(1);
-    let request = DecorationRequest {
-        generation: *generation,
-        document: state.document_snapshot(),
-        theme: theme.clone(),
-        whitespace: state.whitespace(),
-        priority_hunk: viewport_hunk(state),
-    };
-    worker
-        .submit_latest(request)
-        .map_err(|_| anyhow!("decoration worker disconnected"))?;
-    let _ = state
-        .update(StateEvent::BackgroundStatus {
-            message: Some("highlighting…".to_owned()),
-        })
-        .context("failed to update decoration status")?;
-    Ok(())
+struct Highlighting {
+    worker: DecorationWorker,
+    generation: u64,
+    submitted: Option<Instant>,
+}
+
+impl Highlighting {
+    fn submit(
+        &mut self,
+        state: &mut AppState,
+        theme: &Theme,
+        reader: &ReaderRuntime,
+    ) -> Result<()> {
+        self.generation = self.generation.wrapping_add(1);
+        let request = DecorationRequest {
+            generation: self.generation,
+            document: state.document_snapshot(),
+            theme: theme.clone(),
+            whitespace: state.whitespace(),
+            priority_hunk: viewport_hunk(state),
+        };
+        let visible_end = state
+            .visible_rows()
+            .iter()
+            .rfind(|row| {
+                matches!(
+                    row.role,
+                    SemanticRole::Added | SemanticRole::Removed | SemanticRole::Context
+                )
+            })
+            .map(|row| row.line_id);
+        // Reader の受信者はこの loop だけ。次の入力がすでにあれば、この snapshot
+        // の画面外を計算しなくても次回の更新で必ず新しい世代を要求する。
+        self.worker
+            .submit_for_viewport(request, visible_end, !reader.events.is_empty())
+            .map_err(|_| anyhow!("decoration worker disconnected"))?;
+        self.submitted = Some(Instant::now());
+        let _ = state
+            .update(StateEvent::BackgroundStatus {
+                message: Some("highlighting…".to_owned()),
+            })
+            .context("failed to update decoration status")?;
+        Ok(())
+    }
 }
 
 /// Viewport先頭が属するhunkを返す。Worker requestはこのIDだけを先に計算してpartial resultを
@@ -712,13 +741,15 @@ fn apply_effects(
 }
 
 fn drain_reader_updates(
-    reader: &mut ReaderRuntime,
+    reader: &ReaderRuntime,
     parser: &mut GitParser,
     eof: &mut bool,
+    slice: Duration,
 ) -> Result<bool> {
     if *eof {
         return Ok(false);
     }
+    let started = Instant::now();
     let mut changed = false;
     loop {
         match reader.events.try_recv() {
@@ -727,6 +758,9 @@ fn drain_reader_updates(
                     .push(raw_start, &bytes)
                     .context("failed to parse streaming input")?;
                 changed = true;
+                if started.elapsed() >= slice {
+                    break;
+                }
             }
             Ok(ReaderEvent::Eof) => {
                 let _ = parser
@@ -1001,26 +1035,24 @@ fn write_completed_direct(cli: &Cli, document: &DocumentSnapshot, width: u16) ->
 fn passthrough<R: Read, W: Write>(mut reader: R, mut writer: W) -> Result<ExitCode> {
     let mut stripper = AnsiStripper::default();
     let mut input = [0_u8; READ_CHUNK_BYTES];
+    let mut sanitized = Vec::new();
     loop {
         let count = reader.read(&mut input).context("failed to read stdin")?;
-        if count == 0 {
-            let mut sanitized_tail = Vec::new();
-            stripper.finish_into(&mut sanitized_tail);
-            if let Err(error) = writer.write_all(&sanitized_tail) {
-                if error.kind() == io::ErrorKind::BrokenPipe {
-                    return Ok(ExitCode::SUCCESS);
-                }
-                return Err(error).context("failed to write passthrough output");
-            }
-            break;
-        }
-        let mut sanitized = Vec::with_capacity(count);
-        stripper.push(&input[..count], &mut sanitized);
-        if let Err(error) = writer.write_all(&sanitized) {
+        let output = if count == 0 {
+            sanitized.clear();
+            stripper.finish_into(&mut sanitized);
+            &sanitized[..]
+        } else {
+            stripper.strip_or_borrow(&input[..count], &mut sanitized)
+        };
+        if let Err(error) = writer.write_all(output) {
             if error.kind() == io::ErrorKind::BrokenPipe {
                 return Ok(ExitCode::SUCCESS);
             }
             return Err(error).context("failed to write passthrough output");
+        }
+        if count == 0 {
+            break;
         }
     }
     if let Err(error) = writer.flush() {
@@ -1116,6 +1148,38 @@ mod tests {
         assert!(outcome.eof);
         assert_eq!(outcome.input_bytes, 6);
         assert!(parser.snapshot().unwrap().is_complete());
+    }
+
+    #[test]
+    fn continuous_input_yields_between_chunks_without_losing_the_partial_line() {
+        let (sender, events) = crossbeam_channel::bounded(3);
+        let reader = ReaderRuntime {
+            events,
+            store: crate::input::AppendStore::new(),
+        };
+        let mut parser = parser_for_reader(&reader);
+        for bytes in [b"a\nb".as_slice(), b"c\nd"] {
+            sender
+                .send(ReaderEvent::Data {
+                    raw_start: reader.store.append(bytes).unwrap(),
+                    bytes: bytes.to_vec(),
+                })
+                .unwrap();
+        }
+        let _ = reader.store.seal().unwrap();
+        sender.send(ReaderEvent::Eof).unwrap();
+        let mut eof = false;
+        let mut lines = crate::document::DocumentLineReader::new();
+        for (index, expected) in ["a", "bc", "d"].into_iter().enumerate() {
+            assert!(drain_reader_updates(&reader, &mut parser, &mut eof, Duration::ZERO).unwrap());
+            let snapshot = parser.snapshot().unwrap();
+            assert_eq!(snapshot.line_count(), index + 1);
+            let id = snapshot.line_id_at(index).unwrap();
+            assert_eq!(lines.read(&snapshot, id).unwrap().unwrap().text, expected);
+            assert_eq!(eof, index == 2);
+            assert_eq!(snapshot.is_complete(), eof);
+        }
+        assert!(!drain_reader_updates(&reader, &mut parser, &mut eof, Duration::ZERO).unwrap());
     }
 
     #[test]

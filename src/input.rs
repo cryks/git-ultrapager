@@ -42,6 +42,7 @@ pub struct AppendStore {
 struct StoreState {
     /// Memory/temporary-file tierと、append済みlogical length。
     backing: StoreBacking,
+    ascii: bool,
     /// `true`になった後はbackingとlengthを変更しない。
     sealed: bool,
 }
@@ -57,6 +58,8 @@ enum StoreBacking {
 pub(crate) struct AppendStoreStatus {
     /// Status取得時のappend済みbyte数。Sealedなら以後変化しない。
     pub len: u64,
+    pub ascii: bool,
+    pub spilled: bool,
     /// EOF high-water markが固定済みなら`true`。
     pub sealed: bool,
 }
@@ -74,6 +77,7 @@ impl AppendStore {
         Self {
             inner: Arc::new(RwLock::new(StoreState {
                 backing: StoreBacking::Memory(Vec::new()),
+                ascii: true,
                 sealed: false,
             })),
             memory_limit,
@@ -92,13 +96,8 @@ impl AppendStore {
         let end = start
             .checked_add(added)
             .ok_or_else(|| io::Error::other("input length overflow"))?;
-
-        if let StoreBacking::Memory(memory) = &mut state.backing {
-            let exceeds_limit = memory
-                .len()
-                .checked_add(bytes.len())
-                .is_none_or(|length| length > self.memory_limit);
-            if !exceeds_limit {
+        match &mut state.backing {
+            StoreBacking::Memory(memory) if end <= self.memory_limit as u64 => {
                 // `extend_from_slice` の暗黙 allocation failure は process abort になり得る。reserveを
                 // fallible API で先に済ませると、store failure として terminal lifecycleへ返せる。
                 memory
@@ -107,22 +106,21 @@ impl AppendStore {
                         requested: bytes.len(),
                     })?;
                 memory.extend_from_slice(bytes);
-                return Ok(start);
             }
-
-            let file = Arc::new(secure_tempfile()?);
-            write_all_at(&file, memory, 0)?;
-            write_all_at(&file, bytes, start)?;
-            state.backing = StoreBacking::Spill { file, len: end };
-            return Ok(start);
+            StoreBacking::Memory(memory) => {
+                let file = Arc::new(secure_tempfile()?);
+                write_all_at(&file, memory, 0)?;
+                write_all_at(&file, bytes, start)?;
+                state.backing = StoreBacking::Spill { file, len: end };
+            }
+            StoreBacking::Spill { file, len } => {
+                // 直前のpositioned writeが途中で失敗した場合も、logical lengthから上書きすれば、
+                // 再試行で未commit byteを入力の一部として誤採用しない。
+                write_all_at(file, bytes, *len)?;
+                *len = end;
+            }
         }
-
-        if let StoreBacking::Spill { file, len } = &mut state.backing {
-            // 直前のpositioned writeが途中で失敗した場合も、logical lengthから上書きすれば、
-            // 再試行で未commit byteを入力の一部として誤採用しない。
-            write_all_at(file, bytes, *len)?;
-            *len = end;
-        }
+        state.ascii = state.ascii && bytes.is_ascii();
         Ok(start)
     }
 
@@ -172,13 +170,12 @@ impl AppendStore {
                 output
                     .try_reserve_exact(requested)
                     .map_err(|_| StoreError::Allocation { requested })?;
-                output.resize(requested, 0);
                 let start = usize::try_from(range.start)
                     .map_err(|_| io::Error::other("offset does not fit memory"))?;
                 let end = start
                     .checked_add(requested)
                     .ok_or_else(|| io::Error::other("requested range overflow"))?;
-                output.copy_from_slice(&memory[start..end]);
+                output.extend_from_slice(&memory[start..end]);
                 return Ok(());
             }
             StoreBacking::Spill { file, .. } => Arc::clone(file),
@@ -221,6 +218,8 @@ impl AppendStore {
         let state = self.inner.read().map_err(|_| StoreError::LockPoisoned)?;
         Ok(AppendStoreStatus {
             len: state.backing.len(),
+            ascii: state.ascii,
+            spilled: matches!(state.backing, StoreBacking::Spill { .. }),
             sealed: state.sealed,
         })
     }
@@ -246,6 +245,17 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn ascii_status_survives_spill_and_is_snapshot_local() {
+        let store = AppendStore::with_memory_limit(2);
+        store.append(b"abc").unwrap();
+        let first = store.status().unwrap();
+        store.append("猫".as_bytes()).unwrap();
+        store.append(b"abc").unwrap();
+        assert!(first.ascii);
+        assert!(!store.status().unwrap().ascii);
+    }
 
     #[test]
     fn remains_in_memory_at_limit() {

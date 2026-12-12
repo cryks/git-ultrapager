@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::ansi::{
     AnsiStripper, EscapeError, MAX_DEFERRED_OUTPUT_BYTES, StreamingInteractiveEscaper,
-    escape_interactive_bytes_into_counted,
+    escape_interactive_bytes_into_counted, unescaped_text,
 };
 use crate::input::{AppendStore, StoreError};
 use crate::model::LineKind;
@@ -72,9 +72,8 @@ impl RawLineSpan {
 
 /// Indexed ANSI outputをlogical-line境界へ変換するsingle-writer tracker。
 ///
-/// Parserは[`AnsiStripper::push_indexed`]と[`AnsiStripper::finish_indexed`]のcallbackを
-/// [`Self::observe`]へ直結する。OSC/DCS内のraw LFはcallbackに現れないためspanを閉じず、chunkをまたいでも
-/// `raw_start`と可視byteの有無を維持する。EOFではraw storeをsealしてから[`Self::seal_eof`]を呼ぶ。
+/// 可視LFのraw offsetと、末尾行に可視byteが残る場合はその最後のoffsetを受け取る。
+/// OSC/DCS内のraw LFはspanを閉じない。EOFではraw storeをsealしてから[`Self::seal_eof`]を呼ぶ。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RawLineTracker {
     store_id: u64,
@@ -718,6 +717,8 @@ impl DocumentLineStore {
             records: self.records.clone(),
             high_water,
             raw_high_water: raw_status.len,
+            raw_ascii: raw_status.ascii,
+            spill_id: raw_status.spilled.then_some(self.store_id),
             raw_sealed: raw_status.sealed,
         })
     }
@@ -730,6 +731,9 @@ pub struct LineSnapshot {
     records: SpillTable<LogicalLineRecord>,
     high_water: u64,
     raw_high_water: u64,
+    /// ANSI 除去と制御 byte の可視化は ASCII 入力から非 ASCII 文字を生成しない。
+    pub(crate) raw_ascii: bool,
+    spill_id: Option<u64>,
     /// Unterminated recordのboundary検証に使う、snapshot取得時のirreversible seal状態。
     raw_sealed: bool,
 }
@@ -846,6 +850,69 @@ impl OwnedDecodedLine {
     }
 }
 
+/// Spill 後も raw は追記専用なので、同じ store の隣接行を 1 chunk ずつ読める。
+/// 読み始めとランダムアクセスでは要求された行だけを読み、デコードは常に行単位で行う。
+#[derive(Debug, Default)]
+struct RawLineBuffer {
+    bytes: Vec<u8>,
+    window: Option<(u64, Range<u64>)>,
+}
+
+impl RawLineBuffer {
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            window: None,
+        }
+    }
+
+    fn read(&mut self, snapshot: &LineSnapshot, range: Range<u64>) -> Result<&[u8], StoreError> {
+        let Some(store_id) = snapshot.spill_id else {
+            self.window = None;
+            snapshot.raw.read_range_into(range, &mut self.bytes)?;
+            return Ok(&self.bytes);
+        };
+        let mut window = range.clone();
+        if let Some((id, prior)) = &self.window
+            && *id == store_id
+        {
+            if range.start >= prior.start && range.end <= prior.end {
+                return Ok(self.slice(prior.start, range));
+            }
+            let size = CHUNKED_LINE_RAW_BYTES as u64;
+            if range.start >= prior.start && range.start <= prior.end.saturating_add(1) {
+                let ahead = range
+                    .start
+                    .saturating_add(size)
+                    .min(snapshot.raw_high_water);
+                window.end = range.end.max(ahead);
+            } else if range.end <= prior.end && range.end.saturating_add(1) >= prior.start {
+                window.start = range.start.min(range.end.saturating_sub(size));
+            }
+        }
+        self.window = None;
+        // 先読み部分の失敗だけでは本来読める行を失敗扱いにしない。
+        if window == range
+            || snapshot
+                .raw
+                .read_range_into(window.clone(), &mut self.bytes)
+                .is_err()
+        {
+            window = range.clone();
+            snapshot
+                .raw
+                .read_range_into(window.clone(), &mut self.bytes)?;
+        }
+        let start = window.start;
+        self.window = Some((store_id, window));
+        Ok(self.slice(start, range))
+    }
+
+    fn slice(&self, start: u64, range: Range<u64>) -> &[u8] {
+        &self.bytes[(range.start - start) as usize..(range.end - start) as usize]
+    }
+}
+
 /// Snapshot の raw spanを表示textへ遅延変換する、workerごとの再利用可能buffer群。
 ///
 /// `AnsiStripper` はlineごとにGround状態から開始する。Parserがrecordしたlogical-line境界は表示上の
@@ -853,7 +920,7 @@ impl OwnedDecodedLine {
 #[derive(Debug, Default)]
 pub struct LineDecoder {
     record_buffer: Vec<u8>,
-    raw_buffer: Vec<u8>,
+    raw: RawLineBuffer,
     stripped_buffer: Vec<u8>,
     text_buffer: String,
 }
@@ -863,7 +930,7 @@ impl LineDecoder {
     pub const fn new() -> Self {
         Self {
             record_buffer: Vec::new(),
-            raw_buffer: Vec::new(),
+            raw: RawLineBuffer::new(),
             stripped_buffer: Vec::new(),
             text_buffer: String::new(),
         }
@@ -878,38 +945,51 @@ impl LineDecoder {
         snapshot: &LineSnapshot,
         line_id: u64,
     ) -> Result<Option<DecodedLine<'a>>, LineStoreError> {
-        if line_id >= snapshot.high_water {
+        let Some(record) = snapshot.record_with_buffer(line_id, &mut self.record_buffer)? else {
             return Ok(None);
-        }
-        let record = snapshot
-            .records
-            .get_with_buffer(line_id, &mut self.record_buffer)?
-            .ok_or(LineStoreError::MissingRecord {
-                line_id,
-                high_water: snapshot.high_water,
-            })?;
+        };
+        let text = self.decode_record(snapshot, line_id, record)?;
+        Ok(Some(DecodedLine {
+            id: line_id,
+            text,
+            record,
+        }))
+    }
+
+    pub(crate) fn decode_record(
+        &mut self,
+        snapshot: &LineSnapshot,
+        line_id: u64,
+        record: LogicalLineRecord,
+    ) -> Result<&str, LineStoreError> {
         validate_record_boundary(record, snapshot.raw_high_water, snapshot.raw_sealed)?;
-        snapshot
-            .raw
-            .read_range_into(record.raw_range(), &mut self.raw_buffer)?;
+        let raw = self.raw.read(snapshot, record.raw_range())?;
+        let content = if record.terminated() {
+            raw.strip_suffix(b"\r").unwrap_or(raw)
+        } else {
+            raw
+        };
+        let text = if let Some(text) = unescaped_text(content, true) {
+            text
+        } else {
+            self.stripped_buffer.clear();
+            self.stripped_buffer
+                .try_reserve_exact(raw.len())
+                .map_err(|_| LineStoreError::DecodeAllocation {
+                    requested: raw.len(),
+                })?;
+            let mut stripper = AnsiStripper::default();
+            stripper.push(raw, &mut self.stripped_buffer);
+            stripper.finish_into(&mut self.stripped_buffer);
 
-        self.stripped_buffer.clear();
-        self.stripped_buffer
-            .try_reserve_exact(self.raw_buffer.len())
-            .map_err(|_| LineStoreError::DecodeAllocation {
-                requested: self.raw_buffer.len(),
-            })?;
-        let mut stripper = AnsiStripper::default();
-        stripper.push(&self.raw_buffer, &mut self.stripped_buffer);
-        stripper.finish_into(&mut self.stripped_buffer);
-
-        // Parserのlogical-line分割はANSI除去後のLFを境界にする。CRとraw LFの間にSGR resetが
-        // 置かれていてもsanitized lineはCRで終わるため、raw末尾ではなく除去後の末尾を検査する。
-        if record.terminated() && self.stripped_buffer.last() == Some(&b'\r') {
-            let _ = self.stripped_buffer.pop();
-        }
-        let actual_display_len =
+            // CR と LF の間に SGR reset が挟まることがあるため、ANSI 除去後の末尾で判定する。
+            if record.terminated() && self.stripped_buffer.last() == Some(&b'\r') {
+                self.stripped_buffer.pop();
+            }
             escape_interactive_bytes_into_counted(&self.stripped_buffer, &mut self.text_buffer)?;
+            &self.text_buffer
+        };
+        let actual_display_len = text.len();
         let actual_u32 = u32::try_from(actual_display_len).ok();
         let stored_matches = if record.display_len_overflowed() {
             actual_u32.is_none()
@@ -925,11 +1005,7 @@ impl LineDecoder {
             });
         }
 
-        Ok(Some(DecodedLine {
-            id: line_id,
-            text: &self.text_buffer,
-            record,
-        }))
+        Ok(text)
     }
 }
 
@@ -1980,6 +2056,32 @@ mod tests {
     }
 
     #[test]
+    fn spilled_raw_window_tracks_direction_and_never_crosses_stores() {
+        fn snapshot(raw: &[u8]) -> LineSnapshot {
+            let input = AppendStore::with_memory_limit(1);
+            input.append(raw).unwrap();
+            let store = default_store(input);
+            for span in collect_spans(&store, &[raw]) {
+                store.append(span, metadata(1, LineKind::Plain)).unwrap();
+            }
+            store.snapshot().unwrap()
+        }
+        let first = snapshot(b"a\nb\nc\nd\n");
+        let other = snapshot(b"1\n2\n3\n4\n");
+        let mut decoder = LineDecoder::new();
+        assert_eq!(decoder.decode(&first, 0).unwrap().unwrap().text, "a");
+        assert_eq!(decoder.raw.bytes, b"a");
+        assert_eq!(decoder.decode(&first, 1).unwrap().unwrap().text, "b");
+        assert_eq!(decoder.raw.bytes, b"b\nc\nd\n");
+        assert_eq!(decoder.decode(&first, 3).unwrap().unwrap().text, "d");
+        assert_eq!(decoder.decode(&other, 3).unwrap().unwrap().text, "4");
+        assert_eq!(decoder.decode(&other, 2).unwrap().unwrap().text, "3");
+        assert_eq!(decoder.raw.bytes, b"1\n2\n3");
+        assert_eq!(decoder.decode(&other, 0).unwrap().unwrap().text, "1");
+        assert_eq!(decoder.decode(&first, 0).unwrap().unwrap().text, "a");
+    }
+
+    #[test]
     fn decoder_reuses_record_raw_stripped_and_text_buffers() {
         let config = StorageConfig::new(16 * 1024, 16 * 1024, 64, 64).unwrap();
         let storage = StructuralStorage::with_config(config).unwrap();
@@ -2007,25 +2109,25 @@ mod tests {
             "+0123456789abcdefghij"
         );
         let record_ptr = decoder.record_buffer.as_ptr();
-        let raw_ptr = decoder.raw_buffer.as_ptr();
+        let raw_ptr = decoder.raw.bytes.as_ptr();
         let stripped_ptr = decoder.stripped_buffer.as_ptr();
         let text_ptr = decoder.text_buffer.as_ptr();
         let capacities = (
             decoder.record_buffer.capacity(),
-            decoder.raw_buffer.capacity(),
+            decoder.raw.bytes.capacity(),
             decoder.stripped_buffer.capacity(),
             decoder.text_buffer.capacity(),
         );
 
         assert_eq!(decoder.decode(&snapshot, 1).unwrap().unwrap().text, "+x");
         assert_eq!(decoder.record_buffer.as_ptr(), record_ptr);
-        assert_eq!(decoder.raw_buffer.as_ptr(), raw_ptr);
+        assert_eq!(decoder.raw.bytes.as_ptr(), raw_ptr);
         assert_eq!(decoder.stripped_buffer.as_ptr(), stripped_ptr);
         assert_eq!(decoder.text_buffer.as_ptr(), text_ptr);
         assert_eq!(
             (
                 decoder.record_buffer.capacity(),
-                decoder.raw_buffer.capacity(),
+                decoder.raw.bytes.capacity(),
                 decoder.stripped_buffer.capacity(),
                 decoder.text_buffer.capacity(),
             ),

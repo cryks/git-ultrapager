@@ -8,19 +8,21 @@
 //! `DecorationWorkspace`へ計上する。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Style, ThemeSet};
+use syntect::highlighting::{
+    FontStyle, HighlightIterator, HighlightState, Highlighter, Style, ThemeSet,
+};
 use syntect::parsing::{
-    ParseState, Regex as SyntaxRegex, Region as SyntaxRegion, Scope, ScopeStack, SyntaxReference,
-    SyntaxSet,
+    ParseState, Regex as SyntaxRegex, Region as SyntaxRegion, Scope, ScopeStack, ScopeStackOp,
+    SyntaxReference, SyntaxSet,
 };
 use thiserror::Error;
 
@@ -29,6 +31,7 @@ use crate::derived_memory::{DerivedMemoryLease, DerivedMemoryLedger, DerivedMemo
 use crate::text::MAX_SYNTAX_LINE_BYTES;
 
 const SYNTAX_STATE_BASE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CONTINUATION_INFERENCE_LINES: usize = 32;
 
 /// Syntax style を renderer へ渡す immutable span。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,30 +51,99 @@ pub enum HighlightedLine {
     Plain,
 }
 
-/// Decoration workerへ返すsyntax spanとDecorationWorkspace lease。
-///
-/// Styled payloadをleaseより先にdropし、builderは[`Self::into_parts`]でspan ownershipと同時にresult
-/// poolへbyteをtransferする。`None` leaseはPlain resultを表す。
-#[derive(Debug)]
+/// 同じ文法状態から繰り返す行は、論理行内の相対位置も含めて span を共有できる。
+/// 公開後の span は変更せず、行ごとの intraline は別に保持する。
+pub(crate) enum SyntaxSpans {
+    Owned(Vec<SyntaxSpan>),
+    Shared(Arc<SharedSyntaxSpans>),
+}
+
+pub(crate) struct SharedSyntaxSpans {
+    spans: Box<[SyntaxSpan]>,
+    capacity: usize,
+}
+
+impl SyntaxSpans {
+    const SHARED_OVERHEAD: usize = 2 * size_of::<usize>() + size_of::<SharedSyntaxSpans>();
+
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(spans) => spans.capacity(),
+            Self::Shared(entry) => entry.capacity,
+        }
+    }
+
+    fn into_shared(self) -> Self {
+        let Self::Owned(spans) = self else {
+            return self;
+        };
+        let capacity = spans.capacity();
+        // 共有しても result pool には元の Vec の capacity を行ごとに課金し、
+        // ヒットの有無や whitespace の切り替えで後続行の省略境界を変えない。
+        if (capacity - spans.len()) * size_of::<SyntaxSpan>() < Self::SHARED_OVERHEAD {
+            return Self::Owned(spans);
+        }
+        Self::Shared(Arc::new(SharedSyntaxSpans {
+            spans: spans.into_boxed_slice(),
+            capacity,
+        }))
+    }
+}
+
+impl Clone for SyntaxSpans {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Owned(spans) => {
+                let mut copy = Vec::with_capacity(spans.capacity());
+                copy.extend_from_slice(spans);
+                Self::Owned(copy)
+            }
+            Self::Shared(entry) => Self::Shared(Arc::clone(entry)),
+        }
+    }
+}
+
+impl Default for SyntaxSpans {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl std::ops::Deref for SyntaxSpans {
+    type Target = [SyntaxSpan];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(spans) => spans,
+            Self::Shared(entry) => &entry.spans,
+        }
+    }
+}
+
+impl std::fmt::Debug for SyntaxSpans {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self[..].fmt(f)
+    }
+}
+
+impl PartialEq for SyntaxSpans {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl Eq for SyntaxSpans {}
+
+/// Span は diff marker を含む論理行座標。所有権と一緒に出力容量分の lease を移す。
+#[derive(Debug, Default)]
 pub(crate) struct BudgetedHighlightedLine {
-    line: HighlightedLine,
+    spans: SyntaxSpans,
     lease: Option<DerivedMemoryLease>,
 }
 
 impl BudgetedHighlightedLine {
-    pub(crate) fn plain() -> Self {
-        Self {
-            line: HighlightedLine::Plain,
-            lease: None,
-        }
-    }
-
-    pub(crate) fn into_parts(self) -> (HighlightedLine, Option<DerivedMemoryLease>) {
-        (self.line, self.lease)
-    }
-
-    fn line(&self) -> &HighlightedLine {
-        &self.line
+    pub(crate) fn into_parts(self) -> (SyntaxSpans, Option<DerivedMemoryLease>) {
+        (self.spans, self.lease)
     }
 }
 
@@ -156,16 +228,12 @@ impl SyntaxWorker {
 }
 
 fn syntax_actor(requests: Receiver<SyntaxRequest>, responses: Sender<SyntaxResponse>) {
-    let engine =
-        std::panic::catch_unwind(SyntaxEngine::new).unwrap_or(Err(HighlightError::WorkerPanicked));
     while let Ok(request) = requests.recv() {
         let generation = request.generation;
         let request_id = request.request_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine
-                .as_ref()
-                .map_err(|error| error.clone())
-                .and_then(|engine| engine.highlight(&request))
+            let ascii = request.lines.iter().all(|line| line.is_ascii());
+            SyntaxEngine::for_input(ascii)?.highlight(&request)
         }))
         .unwrap_or(Err(HighlightError::WorkerPanicked));
         if responses
@@ -181,8 +249,11 @@ fn syntax_actor(requests: Receiver<SyntaxRequest>, responses: Sender<SyntaxRespo
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SyntaxEngine {
-    assets: Arc<SyntaxAssets>,
+    subset: &'static [String],
+    syntaxes: &'static SyntaxSet,
+    assets: &'static SyntaxAssets,
 }
 
 /// Build時に内部seed entryを追加したprocess-wide asset。
@@ -190,17 +261,15 @@ pub(crate) struct SyntaxEngine {
 /// Seedはsanitized sourceに現れないNUL prefixでだけ到達でき、通常sessionのgrammar動作を変えない。
 /// Runtimeは生成済みdumpを1回deserializeし、actorと同期decoratorはimmutable setを共有する。
 struct SyntaxAssets {
-    syntaxes: SyntaxSet,
     themes: ThemeSet,
     continuation_candidates: HashMap<Scope, Vec<ContinuationCandidate>>,
     /// Baseline grammarがdelimiter位置をこのscope内として読む場合、文字列自体は外側contextを閉じない。
     opaque_scope_prefixes: [Scope; 2],
 }
 
-type SerializedContinuationCandidate = (String, Vec<String>, Vec<String>);
-type SerializedContinuationCandidates = HashMap<Scope, Vec<SerializedContinuationCandidate>>;
-type GeneratedSyntaxAsset = (SyntaxSet, SerializedContinuationCandidates);
+type SyntaxMetadata = (ThemeSet, HashMap<Scope, Vec<ContinuationCandidate>>);
 
+#[derive(serde::Deserialize)]
 struct ContinuationCandidate {
     marker: String,
     opener_patterns: Vec<SyntaxRegex>,
@@ -298,29 +367,25 @@ impl ContinuationCandidate {
     fn last_exit_line(
         &self,
         lines: &[String],
+        last_occurrences: &[usize],
         line_with_newline: &mut String,
         region: &mut SyntaxRegion,
     ) -> Option<usize> {
-        if self.exit_patterns.is_empty() {
+        if self.exit_patterns.is_empty() || last_occurrences.is_empty() {
             return None;
         }
-        let (first, remaining) = lines.split_first()?;
         // 先頭行でexit regexが成立する候補は、missing openerの継続より通常の一時contextである
         // 可能性が高い。後続行だけにcloserがある候補へ絞ると、1行目だけで戻る候補をparse前に除ける。
         if self
-            .exit_evidence(first, line_with_newline, region)
+            .exit_evidence(&lines[0], line_with_newline, region)
             .is_some()
         {
             return None;
         }
-        remaining
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                self.exit_evidence(line, line_with_newline, region)
-                    .map(|_| index + 1)
-            })
-            .last()
+        last_occurrences.iter().copied().find(|&index| {
+            self.exit_evidence(&lines[index], line_with_newline, region)
+                .is_some()
+        })
     }
 }
 
@@ -372,57 +437,82 @@ fn exit_is_partial_comment_delimiter(line: &str, evidence: ExitEvidence) -> bool
 }
 
 impl SyntaxEngine {
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Self, HighlightError> {
-        static ASSETS: OnceLock<Result<Arc<SyntaxAssets>, HighlightError>> = OnceLock::new();
-        let assets = ASSETS
+        Self::for_input(false)
+    }
+
+    pub(crate) fn for_input(ascii: bool) -> Result<Self, HighlightError> {
+        type SyntaxBundle = (SyntaxSet, Vec<String>);
+        static ASCII: OnceLock<Result<SyntaxBundle, HighlightError>> = OnceLock::new();
+        static UNICODE: OnceLock<Result<SyntaxBundle, HighlightError>> = OnceLock::new();
+        let (cell, data): (_, &[u8]) = if ascii {
+            (
+                &ASCII,
+                include_bytes!(concat!(env!("OUT_DIR"), "/syntax-ascii.packdump")),
+            )
+        } else {
+            (
+                &UNICODE,
+                include_bytes!(concat!(env!("OUT_DIR"), "/syntax.packdump")),
+            )
+        };
+        let (syntaxes, subset) = cell
             .get_or_init(|| {
-                let themes = ThemeSet::load_defaults();
-                let (syntaxes, serialized_candidates): GeneratedSyntaxAsset =
-                    syntect::dumps::from_uncompressed_data(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/syntax-with-continuations.packdump"
-                    )))
+                let (syntaxes, subset): SyntaxBundle = syntect::dumps::from_uncompressed_data(data)
                     .map_err(|error| HighlightError::Syntect(error.to_string()))?;
-                let continuation_candidates = serialized_candidates
-                    .into_iter()
-                    .map(|(scope, candidates)| {
-                        let candidates = candidates
-                            .into_iter()
-                            .map(
-                                |(marker, opener_patterns, exit_patterns)| ContinuationCandidate {
-                                    marker,
-                                    opener_patterns: opener_patterns
-                                        .into_iter()
-                                        .map(SyntaxRegex::new)
-                                        .collect(),
-                                    exit_patterns: exit_patterns
-                                        .into_iter()
-                                        .map(SyntaxRegex::new)
-                                        .collect(),
-                                },
-                            )
-                            .collect();
-                        (scope, candidates)
-                    })
-                    .collect();
                 if syntaxes.find_syntax_by_name("Plain Text").is_none() {
                     return Err(HighlightError::MissingPlainText);
                 }
+                Ok((syntaxes, subset))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        static ASSETS: OnceLock<Result<SyntaxAssets, HighlightError>> = OnceLock::new();
+        let assets = ASSETS
+            .get_or_init(|| {
+                let (themes, continuation_candidates): SyntaxMetadata =
+                    syntect::dumps::from_uncompressed_data(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/syntax-metadata.packdump"
+                    )))
+                    .map_err(|error| HighlightError::Syntect(error.to_string()))?;
                 let opaque_scope_prefixes = [
                     Scope::new("comment")
                         .map_err(|error| HighlightError::Syntect(error.to_string()))?,
                     Scope::new("string")
                         .map_err(|error| HighlightError::Syntect(error.to_string()))?,
                 ];
-                Ok(Arc::new(SyntaxAssets {
-                    syntaxes,
+                Ok(SyntaxAssets {
                     themes,
                     continuation_candidates,
                     opaque_scope_prefixes,
-                }))
+                })
             })
-            .clone()?;
-        Ok(Self { assets })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(Self {
+            syntaxes,
+            subset,
+            assets,
+        })
+    }
+
+    /// 軽量版にも全言語の拡張子と shebang がある。選ばれた文法の本体がない時だけ
+    /// 完全版を読み、必ず同じ bundle の SyntaxReference と SyntaxSet を対にして返す。
+    fn resolve(
+        &self,
+        path: Option<&str>,
+        first_line: Option<&str>,
+    ) -> Result<Option<(Self, &'static SyntaxReference)>, HighlightError> {
+        let Some(syntax) = detect_syntax(self.syntaxes, path, first_line) else {
+            return Ok(None);
+        };
+        if self.subset.is_empty() || self.subset.contains(&syntax.name) {
+            return Ok(Some((*self, syntax)));
+        }
+        let full = Self::for_input(false)?;
+        Ok(detect_syntax(full.syntaxes, path, first_line).map(|s| (full, s)))
     }
 
     pub(crate) fn session<'engine>(
@@ -457,14 +547,14 @@ impl SyntaxEngine {
         theme_choice: ThemeChoice,
         state_lease: Option<DerivedMemoryLease>,
     ) -> Result<Option<SyntaxSession<'engine>>, HighlightError> {
-        let Some(syntax) = detect_syntax(&self.assets.syntaxes, path, first_line) else {
+        let Some((engine, syntax)) = self.resolve(path, first_line)? else {
             return Ok(None);
         };
-        let theme = self.theme(theme_choice)?;
+        let highlighter = engine.highlighter(theme_choice)?;
         Ok(Some(SyntaxSession::new(
-            &self.assets.syntaxes,
+            engine.syntaxes,
             syntax,
-            theme,
+            highlighter,
             state_lease,
         )))
     }
@@ -485,20 +575,26 @@ impl SyntaxEngine {
         lines: &[String],
         ledger: &DerivedMemoryLedger,
     ) -> Result<Option<SyntaxSession<'engine>>, HighlightError> {
-        let Some(syntax) = detect_syntax(&self.assets.syntaxes, path, first_line) else {
+        let Some((engine, syntax)) = self.resolve(path, first_line)? else {
             return Ok(None);
         };
-        let theme = self.theme(theme_choice)?;
-        let marker = self.infer_continuation_marker(syntax, theme, lines, ledger);
+        let highlighter = engine.highlighter(theme_choice)?;
+        let mut replay = None;
+        let marker =
+            engine.infer_continuation_marker(syntax, highlighter, lines, ledger, &mut replay);
+        if marker.is_some() || replay.as_ref().is_some_and(|probe| probe.lines.len() == 0) {
+            replay = None;
+        }
         let lease = ledger
             .reserve(
                 DerivedMemoryPool::DecorationWorkspace,
                 SYNTAX_STATE_BASE_BYTES,
             )
             .map_err(|_| HighlightError::WorkspaceBudgetExceeded)?;
-        let mut session = SyntaxSession::new(&self.assets.syntaxes, syntax, theme, Some(lease));
+        let mut session = SyntaxSession::new(engine.syntaxes, syntax, highlighter, Some(lease));
+        session.replay = replay;
         if let Some(marker) = marker {
-            let seeded = session.highlight_line_with_budget(&marker, ledger)?;
+            let seeded = session.highlight_line_with_budget(&marker, ledger, None)?;
             if seeded.is_none() {
                 session.reset_after_skipped_line();
             }
@@ -506,27 +602,32 @@ impl SyntaxEngine {
         Ok(Some(session))
     }
 
-    fn theme(
+    fn highlighter(
         &self,
-        theme_choice: ThemeChoice,
-    ) -> Result<&syntect::highlighting::Theme, HighlightError> {
-        let theme_name = match theme_choice {
-            ThemeChoice::Dark => "base16-ocean.dark",
-            ThemeChoice::Light => "InspiredGitHub",
+        choice: ThemeChoice,
+    ) -> Result<&'static Highlighter<'static>, HighlightError> {
+        static DARK: OnceLock<Highlighter<'static>> = OnceLock::new();
+        static LIGHT: OnceLock<Highlighter<'static>> = OnceLock::new();
+        let (name, cell) = match choice {
+            ThemeChoice::Dark => ("base16-ocean.dark", &DARK),
+            ThemeChoice::Light => ("InspiredGitHub", &LIGHT),
         };
-        self.assets
+        let theme = self
+            .assets
             .themes
             .themes
-            .get(theme_name)
-            .ok_or(HighlightError::MissingTheme(theme_name))
+            .get(name)
+            .ok_or(HighlightError::MissingTheme(name))?;
+        Ok(cell.get_or_init(|| Highlighter::new(theme)))
     }
 
     fn infer_continuation_marker(
         &self,
         syntax: &SyntaxReference,
-        theme: &syntect::highlighting::Theme,
+        highlighter: &Highlighter<'_>,
         lines: &[String],
         ledger: &DerivedMemoryLedger,
+        replay: &mut Option<SyntaxReplay>,
     ) -> Option<String> {
         let candidates = self.assets.continuation_candidates.get(&syntax.scope)?;
         let filter_line_bytes = lines
@@ -557,10 +658,21 @@ impl SyntaxEngine {
             .ok()?;
         let mut filter_line = String::with_capacity(filter_line_bytes);
         let mut exit_region = SyntaxRegion::new();
+        // 終了パターンは行単位なので、同じ文字列は最後の位置だけを調べればよい。
+        // 先頭行に一致する候補は除外するため、先頭と同じ行は後続の根拠にならない。
+        let mut indices = [0; MAX_CONTINUATION_INFERENCE_LINES];
+        let mut count = 0;
+        for index in (1..lines.len()).rev() {
+            let line = &lines[index];
+            if line != &lines[0] && !lines[index + 1..].contains(line) {
+                indices[count] = index;
+                count += 1;
+            }
+        }
         let mut eligible_candidates = Vec::with_capacity(candidates.len());
         eligible_candidates.extend(candidates.iter().filter_map(|candidate| {
             candidate
-                .last_exit_line(lines, &mut filter_line, &mut exit_region)
+                .last_exit_line(lines, &indices[..count], &mut filter_line, &mut exit_region)
                 .map(|last_exit| (candidate, last_exit))
         }));
         let mut best_score = None;
@@ -581,31 +693,8 @@ impl SyntaxEngine {
                 .max()?
         };
         let probe_lines = &lines[..=max_probe_line];
-        let max_line_bytes = probe_lines.iter().map(String::len).max().unwrap_or(0);
-        let state_bytes = SYNTAX_STATE_BASE_BYTES
-            .checked_add(
-                max_line_bytes.checked_mul(SyntaxProbeSession::STATE_BYTES_PER_INPUT_BYTE)?,
-            )?
-            .checked_mul(probe_lines.len().checked_add(1)?)?
-            .checked_add(
-                probe_lines
-                    .len()
-                    .checked_mul(size_of::<SyntaxProbeState>())?,
-            )?;
-        let _baseline_states_lease = ledger
-            .reserve(DerivedMemoryPool::DecorationWorkspace, state_bytes)
-            .ok()?;
-        let (baseline_seed, baseline_states) = {
-            let mut baseline = self.probe_session(syntax, ledger)?;
-            baseline.advance_with_budget("", ledger).ok()??;
-            let seed = baseline.snapshot();
-            let mut states = Vec::with_capacity(probe_lines.len());
-            for line in probe_lines {
-                baseline.advance_with_budget(line, ledger).ok()??;
-                states.push(baseline.snapshot());
-            }
-            (seed, states)
-        };
+        let (baseline_seed, probe) = self.probe_baseline(syntax, probe_lines, ledger)?;
+        let baseline_states = &replay.insert(probe).states;
 
         if unclosed_comment_fallback {
             let mut best_opener_consumed = None;
@@ -650,7 +739,7 @@ impl SyntaxEngine {
             if !selected_markers.is_empty() {
                 return self.equivalent_inference_marker(
                     syntax,
-                    theme,
+                    highlighter,
                     &selected_markers,
                     lines,
                     ledger,
@@ -759,7 +848,7 @@ impl SyntaxEngine {
         let convergence_line = best_score.convergence_line;
         self.equivalent_inference_marker(
             syntax,
-            theme,
+            highlighter,
             &selected_markers,
             &lines[..=convergence_line],
             ledger,
@@ -769,7 +858,7 @@ impl SyntaxEngine {
     fn equivalent_inference_marker(
         &self,
         syntax: &SyntaxReference,
-        theme: &syntect::highlighting::Theme,
+        highlighter: &Highlighter<'_>,
         markers: &[&str],
         lines: &[String],
         ledger: &DerivedMemoryLedger,
@@ -787,18 +876,81 @@ impl SyntaxEngine {
             .reserve(DerivedMemoryPool::DecorationWorkspace, output_vec_bytes)
             .ok()?;
         let expected =
-            self.inference_highlight_output(syntax, theme, first_marker, lines, ledger)?;
+            self.inference_highlight_output(syntax, highlighter, first_marker, lines, ledger)?;
         for marker in markers.iter().copied().skip(1) {
-            let actual = self.inference_highlight_output(syntax, theme, marker, lines, ledger)?;
+            let actual =
+                self.inference_highlight_output(syntax, highlighter, marker, lines, ledger)?;
             if actual.len() != expected.len()
                 || actual.iter().zip(&expected).any(|(actual, expected)| {
-                    !highlighted_lines_equivalent(actual.line(), expected.line())
+                    !syntax_spans_equivalent(&actual.spans, &expected.spans)
                 })
             {
                 return None;
             }
         }
         Some(first_marker.to_owned())
+    }
+
+    fn probe_baseline(
+        &self,
+        syntax: &SyntaxReference,
+        probe_lines: &[String],
+        ledger: &DerivedMemoryLedger,
+    ) -> Option<(SyntaxProbeState, SyntaxReplay)> {
+        let max_line_bytes = probe_lines.iter().map(String::len).max().unwrap_or(0);
+        let state_bytes = SYNTAX_STATE_BASE_BYTES
+            .checked_add(
+                max_line_bytes.checked_mul(SyntaxProbeSession::STATE_BYTES_PER_INPUT_BYTE)?,
+            )?
+            .checked_mul(probe_lines.len().checked_add(1)?)?
+            .checked_add(
+                probe_lines
+                    .len()
+                    .checked_mul(size_of::<SyntaxProbeState>())?,
+            )?;
+        let pool = DerivedMemoryPool::DecorationWorkspace;
+        let mut lease = ledger.reserve(pool, state_bytes).ok()?;
+        // 先読みの複製は任意。もう片側の候補判定と本計算の一時領域を優先する。
+        const MAX_REPLAY_STATES: usize = 3 * 1024 * 1024;
+        const MAX_REPLAY_OPERATIONS: usize = 256 * 1024;
+        let keep_lines = probe_lines.len() > 1
+            && state_bytes <= MAX_REPLAY_STATES
+            && ledger.snapshot().reserved_bytes(pool) < pool.limit_bytes() / 3
+            && lease
+                .reserve(MAX_REPLAY_OPERATIONS + probe_lines.len() * size_of::<ParsedLine>())
+                .is_ok();
+        let mut remaining = if keep_lines { MAX_REPLAY_OPERATIONS } else { 0 };
+        let mut parsed = Vec::with_capacity(if keep_lines { probe_lines.len() } else { 0 });
+        let (baseline_seed, states) = {
+            let mut baseline = self.probe_session(syntax, ledger)?;
+            baseline.advance_with_budget("", ledger).ok()??;
+            let seed = baseline.snapshot();
+            let mut states = Vec::with_capacity(probe_lines.len());
+            for line in probe_lines {
+                baseline
+                    .advance_through(line, usize::MAX, ledger, |input| {
+                        let bytes = input.text.capacity()
+                            + input.operations.capacity() * size_of::<(usize, ScopeStackOp)>();
+                        if bytes <= remaining {
+                            remaining -= bytes;
+                            parsed.push(input);
+                        } else {
+                            remaining = 0;
+                        }
+                    })
+                    .ok()??;
+                states.push(baseline.snapshot());
+            }
+            (seed, states)
+        };
+        Some((
+            baseline_seed,
+            SyntaxReplay {
+                states,
+                lines: parsed.into_iter().enumerate(),
+                _lease: lease,
+            },
+        ))
     }
 
     fn probe_session<'engine>(
@@ -812,11 +964,7 @@ impl SyntaxEngine {
                 SYNTAX_STATE_BASE_BYTES,
             )
             .ok()?;
-        Some(SyntaxProbeSession::new(
-            &self.assets.syntaxes,
-            syntax,
-            lease,
-        ))
+        Some(SyntaxProbeSession::new(self.syntaxes, syntax, lease))
     }
 
     fn probe_session_from_state<'engine>(
@@ -831,17 +979,13 @@ impl SyntaxEngine {
         let lease = ledger
             .reserve(DerivedMemoryPool::DecorationWorkspace, state_bytes)
             .ok()?;
-        Some(SyntaxProbeSession::from_state(
-            &self.assets.syntaxes,
-            state,
-            lease,
-        ))
+        Some(SyntaxProbeSession::from_state(self.syntaxes, state, lease))
     }
 
     fn inference_highlight_output<'engine>(
         &'engine self,
         syntax: &'engine SyntaxReference,
-        theme: &'engine syntect::highlighting::Theme,
+        highlighter: &Highlighter<'_>,
         marker: &str,
         lines: &[String],
         ledger: &DerivedMemoryLedger,
@@ -852,11 +996,19 @@ impl SyntaxEngine {
                 SYNTAX_STATE_BASE_BYTES,
             )
             .ok()?;
-        let mut session = SyntaxSession::new(&self.assets.syntaxes, syntax, theme, Some(lease));
-        drop(session.highlight_line_with_budget(marker, ledger).ok()??);
+        let mut session = SyntaxSession::new(self.syntaxes, syntax, highlighter, Some(lease));
+        drop(
+            session
+                .highlight_line_with_budget(marker, ledger, None)
+                .ok()??,
+        );
         lines
             .iter()
-            .map(|line| session.highlight_line_with_budget(line, ledger).ok()?)
+            .map(|line| {
+                session
+                    .highlight_line_with_budget(line, ledger, None)
+                    .ok()?
+            })
             .collect()
     }
 
@@ -867,10 +1019,11 @@ impl SyntaxEngine {
             request.theme,
         )?;
         let mut output = Vec::with_capacity(request.lines.len());
+        let mut cache = SyntaxCache::new(&DerivedMemoryLedger::new());
 
         for line in request.lines.iter() {
             output.push(match session.as_mut() {
-                Some(session) => session.highlight_line(line)?,
+                Some(session) => session.highlight_line_inner(line, cache.as_mut())?,
                 None => HighlightedLine::Plain,
             });
         }
@@ -884,10 +1037,109 @@ impl SyntaxEngine {
 /// 順番どおり渡す。Hunkごとに作り直すことで、別hunkの不完全なsyntax stateを持ち越さない。
 pub(crate) struct SyntaxSession<'engine> {
     syntaxes: &'engine SyntaxSet,
-    syntax: &'engine syntect::parsing::SyntaxReference,
-    theme: &'engine syntect::highlighting::Theme,
-    highlighter: HighlightLines<'engine>,
+    syntax: &'engine SyntaxReference,
+    highlighter: &'engine Highlighter<'engine>,
+    state: Rc<SyntaxState>,
+    replay: Option<SyntaxReplay>,
+    state_input_bytes: usize,
     state_lease: Option<DerivedMemoryLease>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SyntaxState {
+    parse: ParseState,
+    highlight: HighlightState,
+}
+
+impl SyntaxState {
+    fn new(syntax: &SyntaxReference, highlighter: &Highlighter<'_>) -> Self {
+        Self {
+            parse: ParseState::new(syntax),
+            highlight: HighlightState::new(highlighter, ScopeStack::new()),
+        }
+    }
+}
+
+/// 同じ hunk の両側で、入力と遷移前の状態が完全に一致した行だけを再利用する。
+/// 複数行の文字列やコメントでは同じ行でも異なる色・遷移先になる。
+pub(crate) struct SyntaxCache<'engine> {
+    entries: VecDeque<SyntaxTransition<'engine>>,
+    _lease: DerivedMemoryLease,
+}
+
+struct SyntaxTransition<'engine> {
+    syntax: &'engine SyntaxReference,
+    highlighter: &'engine Highlighter<'engine>,
+    line: Box<str>,
+    before: Rc<SyntaxState>,
+    after: Rc<SyntaxState>,
+    state_input_bytes: usize,
+    spans: SyntaxSpans,
+    offset: usize,
+}
+
+/// Oniguruma の capture を含む状態をスレッド間で共有せず、同じ文法・配色と
+/// 直前の入力から各区間の開始状態を再現する。再現結果は必ず元の状態と比較する。
+#[derive(Clone, Copy)]
+pub(crate) struct SyntaxSeed<'a> {
+    syntaxes: &'a SyntaxSet,
+    syntax: &'a SyntaxReference,
+    highlighter: &'a Highlighter<'a>,
+    line: &'a str,
+}
+
+impl<'a> SyntaxSeed<'a> {
+    pub(crate) fn reproduce(self, ledger: &DerivedMemoryLedger) -> Option<SyntaxSession<'a>> {
+        let lease = ledger
+            .reserve(
+                DerivedMemoryPool::DecorationWorkspace,
+                SYNTAX_STATE_BASE_BYTES,
+            )
+            .ok()?;
+        let mut session =
+            SyntaxSession::new(self.syntaxes, self.syntax, self.highlighter, Some(lease));
+        session
+            .highlight_line_with_budget(self.line, ledger, None)
+            .ok()??;
+        Some(session)
+    }
+
+    pub(crate) fn matches(self, active: &SyntaxSession<'_>, ledger: &DerivedMemoryLedger) -> bool {
+        self.reproduce(ledger)
+            .is_some_and(|session| session.state == active.state)
+    }
+}
+
+impl SyntaxCache<'_> {
+    const SLOTS: usize = 16;
+    const MAX_LINE: usize = 2048;
+    const MAX_STATE_INPUT: usize = 8192;
+
+    pub(crate) fn new(ledger: &DerivedMemoryLedger) -> Option<Self> {
+        let pool = DerivedMemoryPool::DecorationWorkspace;
+        let state_bytes = SYNTAX_STATE_BASE_BYTES
+            + size_of::<SyntaxState>()
+            + 2 * size_of::<usize>()
+            + Self::MAX_STATE_INPUT * SyntaxSession::STATE_BYTES_PER_INPUT_BYTE;
+        let entry_bytes = size_of::<SyntaxTransition<'_>>()
+            + 2 * state_bytes
+            + SyntaxSpans::SHARED_OVERHEAD
+            + Self::MAX_LINE * (1 + size_of::<SyntaxSpan>());
+        // 片側の先読みが残っていても、もう片側の解析を任意のキャッシュで妨げない。
+        // 並列時は親の全容量でなく、各区間に残っている作業枠を基準にする。
+        if ledger.snapshot().reserved_bytes(pool) > pool.limit_bytes() / 2 {
+            return None;
+        }
+        let slots = Self::SLOTS.min(ledger.workspace_available() / 2 / entry_bytes);
+        if slots == 0 {
+            return None;
+        }
+        let lease = ledger.reserve(pool, slots * entry_bytes).ok()?;
+        Some(Self {
+            entries: VecDeque::with_capacity(slots),
+            _lease: lease,
+        })
+    }
 }
 
 /// 候補stateの合流判定だけを行い、theme lookupと`SyntaxSpan`生成を持たないparse session。
@@ -904,20 +1156,67 @@ struct SyntaxProbeState {
     scope_stack: ScopeStack,
 }
 
-impl SyntaxSession<'_> {
+struct ParsedLine {
+    text: String,
+    operations: Vec<(usize, ScopeStackOp)>,
+}
+
+impl ParsedLine {
+    fn parse(
+        line: &str,
+        state: &mut ParseState,
+        syntaxes: &SyntaxSet,
+    ) -> Result<Self, HighlightError> {
+        // `load_defaults_newlines` のgrammarはline末尾の`\n`でsingle-line contextをpopする。
+        // Modelは改行をlogical lineから分離するため、worker内だけsynthetic newlineを補い、返す
+        // spanはoriginal byte lengthでclipする。
+        let mut text = String::with_capacity(line.len() + 1);
+        text.push_str(line);
+        text.push('\n');
+        let operations = state
+            .parse_line(&text, syntaxes)
+            .map_err(|error| HighlightError::Syntect(error.to_string()))?;
+        Ok(Self { text, operations })
+    }
+}
+
+/// 継続候補の判定では先頭に空行を補うため、実際の先頭行とは parser の状態が違う。
+/// 直前の状態が合流してからだけ操作列を使い、配色は実際の scope stack から計算する。
+struct SyntaxReplay {
+    states: Vec<SyntaxProbeState>,
+    lines: std::iter::Enumerate<std::vec::IntoIter<ParsedLine>>,
+    _lease: DerivedMemoryLease,
+}
+
+impl SyntaxReplay {
+    fn next(&mut self, line: &str, state: &ParseState) -> Option<(ParsedLine, ParseState)> {
+        let (index, input) = self.lines.next()?;
+        if index == 0
+            || input.text.strip_suffix('\n') != Some(line)
+            || self.states[index - 1].parse_state != *state
+        {
+            return None;
+        }
+        Some((input, self.states[index].parse_state.clone()))
+    }
+}
+
+impl<'engine> SyntaxSession<'engine> {
     const STATE_BYTES_PER_INPUT_BYTE: usize = 8;
 
-    fn new<'engine>(
+    fn new(
         syntaxes: &'engine SyntaxSet,
         syntax: &'engine SyntaxReference,
-        theme: &'engine syntect::highlighting::Theme,
+        highlighter: &'engine Highlighter<'engine>,
         state_lease: Option<DerivedMemoryLease>,
-    ) -> SyntaxSession<'engine> {
-        SyntaxSession {
+    ) -> Self {
+        Self {
             syntaxes,
             syntax,
-            theme,
-            highlighter: HighlightLines::new(syntax, theme),
+            highlighter,
+            state: Rc::new(SyntaxState::new(syntax, highlighter)),
+            replay: None,
+            state_input_bytes: 0,
             state_lease,
         }
     }
@@ -930,6 +1229,7 @@ impl SyntaxSession<'_> {
         &mut self,
         line: &str,
         ledger: &DerivedMemoryLedger,
+        cache: Option<&mut SyntaxCache<'engine>>,
     ) -> Result<Option<BudgetedHighlightedLine>, HighlightError> {
         if line.len() > MAX_SYNTAX_LINE_BYTES || !self.ensure_state_budget(line.len()) {
             self.reset_after_skipped_line();
@@ -947,18 +1247,15 @@ impl SyntaxSession<'_> {
                     return Ok(None);
                 }
             };
-        let highlighted = self.highlight_line_inner(line)?;
-        let output_bytes = match &highlighted {
-            HighlightedLine::Styled(spans) => spans
-                .capacity()
-                .checked_mul(size_of::<SyntaxSpan>())
-                .unwrap_or(workspace_bytes),
-            HighlightedLine::Plain => 0,
-        };
+        let spans = self.styled_line(line, cache, 1)?;
+        let output_bytes = spans
+            .capacity()
+            .checked_mul(size_of::<SyntaxSpan>())
+            .unwrap_or(workspace_bytes);
         if output_bytes > workspace.bytes() {
             // Upper-bound違反を事後chargeすると、allocation済みの未計上期間が生じる。Payloadをlease
             // より先にdropし、このlineをpublishしない。
-            drop(highlighted);
+            drop(spans);
             return Ok(None);
         } else {
             let released = workspace.bytes() - output_bytes;
@@ -967,41 +1264,186 @@ impl SyntaxSession<'_> {
             }
         }
         Ok(Some(BudgetedHighlightedLine {
-            line: highlighted,
+            spans,
             lease: (output_bytes > 0).then_some(workspace),
         }))
     }
 
     /// Logical source lineを1行進め、original content byteへのspanを返す。
+    #[cfg(test)]
     pub(crate) fn highlight_line(&mut self, line: &str) -> Result<HighlightedLine, HighlightError> {
+        self.highlight_line_inner(line, None)
+    }
+
+    fn highlight_line_inner(
+        &mut self,
+        line: &str,
+        cache: Option<&mut SyntaxCache<'engine>>,
+    ) -> Result<HighlightedLine, HighlightError> {
         if line.len() > MAX_SYNTAX_LINE_BYTES {
             self.reset_after_skipped_line();
             return Ok(HighlightedLine::Plain);
         }
-
-        self.highlight_line_inner(line)
+        Ok(HighlightedLine::Styled(
+            match self.styled_line(line, cache, 0)? {
+                SyntaxSpans::Owned(spans) => spans,
+                SyntaxSpans::Shared(entry) => {
+                    let mut owned = Vec::with_capacity(entry.capacity);
+                    owned.extend_from_slice(&entry.spans);
+                    owned
+                }
+            },
+        ))
     }
 
-    fn highlight_line_inner(&mut self, line: &str) -> Result<HighlightedLine, HighlightError> {
-        // `load_defaults_newlines` のgrammarはline末尾の`\n`でsingle-line contextをpopする。
-        // Modelは改行をlogical lineから分離するため、worker内だけsynthetic newlineを補い、返す
-        // spanはoriginal byte lengthでclipする。
-        let mut line_with_newline = String::with_capacity(line.len() + 1);
-        line_with_newline.push_str(line);
-        line_with_newline.push('\n');
-        let regions = self
-            .highlighter
-            .highlight_line(&line_with_newline, self.syntaxes)
-            .map_err(|error| HighlightError::Syntect(error.to_string()))?;
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        std::ptr::eq(self.syntax, other.syntax)
+            && std::ptr::eq(self.highlighter, other.highlighter)
+            && self.state == other.state
+    }
+
+    /// 異なる行が続いても状態が動かない区間だけを並列候補にする。これは負荷の
+    /// 見積もりであり、後続区間にも同じ状態が続くかは各境界で別途検証する。
+    pub(crate) fn repeated_state<'a>(
+        &'a self,
+        cache: &'a SyntaxCache<'_>,
+        ledger: &DerivedMemoryLedger,
+    ) -> Option<SyntaxSeed<'a>> {
+        if cache.entries.len() != SyntaxCache::SLOTS
+            || cache
+                .entries
+                .iter()
+                .any(|entry| !Rc::ptr_eq(&entry.before, &entry.after) || self.state != entry.before)
+        {
+            return None;
+        }
+        self.seed(&cache.entries.back()?.line, ledger)
+    }
+
+    pub(crate) fn seed<'a>(
+        &'a self,
+        line: &'a str,
+        ledger: &DerivedMemoryLedger,
+    ) -> Option<SyntaxSeed<'a>> {
+        let seed = SyntaxSeed {
+            syntaxes: self.syntaxes,
+            syntax: self.syntax,
+            highlighter: self.highlighter,
+            line,
+        };
+        seed.matches(self, ledger).then_some(seed)
+    }
+
+    fn styled_line(
+        &mut self,
+        line: &str,
+        cache: Option<&mut SyntaxCache<'engine>>,
+        offset: usize,
+    ) -> Result<SyntaxSpans, HighlightError> {
+        let probed = self
+            .replay
+            .as_mut()
+            .and_then(|replay| replay.next(line, &self.state.parse));
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|probe| probe.lines.len() == 0)
+        {
+            self.replay = None;
+        }
+        let next_bytes = self.state_input_bytes.saturating_add(line.len() + 1);
+        let Some(cache) = cache.filter(|_| line.len() <= SyntaxCache::MAX_LINE) else {
+            self.state_input_bytes = next_bytes;
+            return self.parse_line(line, offset, probed);
+        };
+        // Plain Text には本文を読む規則がないことを build 時に検証している。
+        let plain = self.syntax.name == "Plain Text";
+        if let Some(entry) = cache.entries.iter().rev().find(|entry| {
+            entry.line.len() == line.len()
+                && (plain || entry.line.as_ref() == line)
+                && entry.offset == offset
+                && std::ptr::eq(entry.syntax, self.syntax)
+                && std::ptr::eq(entry.highlighter, self.highlighter)
+                && entry.before == self.state
+        }) {
+            self.state = Rc::clone(&entry.after);
+            self.state_input_bytes = entry.state_input_bytes;
+            return Ok(entry.spans.clone());
+        }
+
+        // 深いネストや逆参照用の入力を抱えた状態を無制限に複製しない。
+        if next_bytes > SyntaxCache::MAX_STATE_INPUT {
+            self.state_input_bytes = next_bytes;
+            return self.parse_line(line, offset, probed);
+        }
+        if cache.entries.len() == cache.entries.capacity() {
+            cache.entries.pop_front();
+        }
+        let before = Rc::clone(&self.state);
+        let spans = self.parse_line(line, offset, probed)?;
+        if spans.capacity() > SyntaxCache::MAX_LINE {
+            self.state_input_bytes = next_bytes;
+            return Ok(spans);
+        }
+        let spans = spans.into_shared();
+        // 閉じ括弧などで既知の状態へ戻ると抜けたブロックの入力は残らない。
+        // 同じ状態の実体を再利用し、複製上限もその時点の入力長に戻す。
+        if before == self.state {
+            self.state = Rc::clone(&before);
+        } else if let Some(previous) = cache.entries.iter().rev().find(|entry| {
+            std::ptr::eq(entry.syntax, self.syntax)
+                && std::ptr::eq(entry.highlighter, self.highlighter)
+                && entry.after == self.state
+        }) {
+            self.state = Rc::clone(&previous.after);
+            self.state_input_bytes = previous.state_input_bytes;
+        } else {
+            self.state_input_bytes = next_bytes;
+        }
+        cache.entries.push_back(SyntaxTransition {
+            syntax: self.syntax,
+            highlighter: self.highlighter,
+            line: line.into(),
+            before,
+            after: Rc::clone(&self.state),
+            state_input_bytes: self.state_input_bytes,
+            spans: spans.clone(),
+            offset,
+        });
+        Ok(spans)
+    }
+
+    fn parse_line(
+        &mut self,
+        line: &str,
+        origin: usize,
+        probed: Option<(ParsedLine, ParseState)>,
+    ) -> Result<SyntaxSpans, HighlightError> {
+        let state = Rc::make_mut(&mut self.state);
+        let input = if let Some((input, after)) = probed {
+            state.parse = after;
+            input
+        } else {
+            ParsedLine::parse(line, &mut state.parse, self.syntaxes)?
+        };
+        // synthetic newline を含む領域 Vec を span へ変換する。空行を含めてこの
+        // capacity が result pool の課金と後続行の省略境界を決める。
+        let regions: Vec<_> = HighlightIterator::new(
+            &mut state.highlight,
+            &input.operations,
+            &input.text,
+            self.highlighter,
+        )
+        .collect();
         let mut offset = 0_usize;
-        let spans = regions
+        let spans: Vec<_> = regions
             .into_iter()
             .filter_map(|(style, text)| {
                 let start = offset;
                 offset += text.len();
                 let end = offset.min(line.len());
                 (start < end).then_some(SyntaxSpan {
-                    byte_range: start..end,
+                    byte_range: origin + start..origin + end,
                     foreground: (style.foreground.r, style.foreground.g, style.foreground.b),
                     bold: style.font_style.contains(FontStyle::BOLD),
                     italic: style.font_style.contains(FontStyle::ITALIC),
@@ -1009,7 +1451,7 @@ impl SyntaxSession<'_> {
                 })
             })
             .collect();
-        Ok(HighlightedLine::Styled(spans))
+        Ok(SyntaxSpans::Owned(spans))
     }
 
     fn ensure_state_budget(&mut self, line_len: usize) -> bool {
@@ -1034,7 +1476,13 @@ impl SyntaxSession<'_> {
     /// 省略したlineがmultiline string/commentを開閉したかは判定できない。直前stateを継続すると
     /// 未確認の遷移を既知として扱うため、callerは省略したlineが属するold/new sideだけをresetする。
     pub(crate) fn reset_after_skipped_line(&mut self) {
-        self.highlighter = HighlightLines::new(self.syntax, self.theme);
+        self.replay = None;
+        self.state = Rc::new(SyntaxState::new(self.syntax, self.highlighter));
+        self.state_input_bytes = 0;
+    }
+
+    pub(crate) fn discard_replay(&mut self) {
+        self.replay = None;
     }
 }
 
@@ -1079,33 +1527,11 @@ impl<'engine> SyntaxProbeSession<'engine> {
         ledger: &DerivedMemoryLedger,
     ) -> Result<Option<bool>, HighlightError> {
         if offset > line.len()
-            || line.len() > MAX_SYNTAX_LINE_BYTES
-            || !self.ensure_state_budget(line.len())
+            || self
+                .advance_through(line, offset, ledger, |_| {})?
+                .is_none()
         {
             return Ok(None);
-        }
-        let Some(workspace_bytes) = syntax_workspace_upper_bound(line.len()) else {
-            return Ok(None);
-        };
-        let _workspace =
-            match ledger.reserve(DerivedMemoryPool::DecorationWorkspace, workspace_bytes) {
-                Ok(lease) => lease,
-                Err(_) => return Ok(None),
-            };
-        let mut line_with_newline = String::with_capacity(line.len() + 1);
-        line_with_newline.push_str(line);
-        line_with_newline.push('\n');
-        let operations = self
-            .parse_state
-            .parse_line(&line_with_newline, self.syntaxes)
-            .map_err(|error| HighlightError::Syntect(error.to_string()))?;
-        for (position, operation) in operations {
-            if position > offset {
-                break;
-            }
-            self.scope_stack
-                .apply(&operation)
-                .map_err(|error| HighlightError::Syntect(error.to_string()))?;
         }
         Ok(Some(prefixes.iter().any(|prefix| {
             self.scope_stack
@@ -1120,6 +1546,16 @@ impl<'engine> SyntaxProbeSession<'engine> {
         line: &str,
         ledger: &DerivedMemoryLedger,
     ) -> Result<Option<()>, HighlightError> {
+        self.advance_through(line, usize::MAX, ledger, |_| {})
+    }
+
+    fn advance_through(
+        &mut self,
+        line: &str,
+        offset: usize,
+        ledger: &DerivedMemoryLedger,
+        record: impl FnOnce(ParsedLine),
+    ) -> Result<Option<()>, HighlightError> {
         if line.len() > MAX_SYNTAX_LINE_BYTES || !self.ensure_state_budget(line.len()) {
             return Ok(None);
         }
@@ -1131,18 +1567,16 @@ impl<'engine> SyntaxProbeSession<'engine> {
                 Ok(lease) => lease,
                 Err(_) => return Ok(None),
             };
-        let mut line_with_newline = String::with_capacity(line.len() + 1);
-        line_with_newline.push_str(line);
-        line_with_newline.push('\n');
-        let operations = self
-            .parse_state
-            .parse_line(&line_with_newline, self.syntaxes)
-            .map_err(|error| HighlightError::Syntect(error.to_string()))?;
-        for (_, operation) in operations {
+        let input = ParsedLine::parse(line, &mut self.parse_state, self.syntaxes)?;
+        for (position, operation) in &input.operations {
+            if *position > offset {
+                break;
+            }
             self.scope_stack
-                .apply(&operation)
+                .apply(operation)
                 .map_err(|error| HighlightError::Syntect(error.to_string()))?;
         }
+        record(input);
         Ok(Some(()))
     }
 
@@ -1170,16 +1604,6 @@ impl<'engine> SyntaxProbeSession<'engine> {
         self.state_lease
             .reserve(required - self.state_lease.bytes())
             .is_ok()
-    }
-}
-
-fn highlighted_lines_equivalent(left: &HighlightedLine, right: &HighlightedLine) -> bool {
-    match (left, right) {
-        (HighlightedLine::Plain, HighlightedLine::Plain) => true,
-        (HighlightedLine::Styled(left), HighlightedLine::Styled(right)) => {
-            syntax_spans_equivalent(left, right)
-        }
-        _ => false,
     }
 }
 
@@ -1265,17 +1689,202 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefix_replay_needs_the_same_line_and_incoming_state() {
+        let engine = SyntaxEngine::new().unwrap();
+        let ledger = DerivedMemoryLedger::new();
+        let lines = ["fn f() {", "let number = 1;", "let text = \"ok\";", "}"].map(String::from);
+        let open = || {
+            engine
+                .session(Some("file.rs"), None, ThemeChoice::Dark)
+                .unwrap()
+                .unwrap()
+        };
+        let mut reference = open();
+        let (_, mut probe) = engine
+            .probe_baseline(reference.syntax, &lines, &ledger)
+            .unwrap();
+        assert!(probe.next(&lines[0], &reference.state.parse).is_none());
+        reference.highlight_line(&lines[0]).unwrap();
+        assert!(probe.next(&lines[1], &reference.state.parse).is_some());
+        assert!(
+            probe
+                .next("let text = 1;", &reference.state.parse)
+                .is_none()
+        );
+        reference.highlight_line("/*").unwrap();
+        assert!(probe.next(&lines[3], &reference.state.parse).is_none());
+        drop(probe);
+
+        let mut session = engine
+            .session_with_inferred_continuation(
+                Some("file.rs"),
+                None,
+                ThemeChoice::Dark,
+                &lines,
+                &ledger,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(session.replay.is_some());
+        let mut reference = open();
+        for line in &lines {
+            assert_eq!(
+                session.highlight_line(line).unwrap(),
+                reference.highlight_line(line).unwrap()
+            );
+        }
+        assert!(session.replay.is_none());
+        drop(session);
+        assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
+    }
+
+    #[test]
+    fn cached_transitions_preserve_regions_and_budget_across_lexical_states() {
+        let engine = SyntaxEngine::new().unwrap();
+        let ledger = DerivedMemoryLedger::new();
+        let mut cache = SyntaxCache::new(&ledger).unwrap();
+        for path in ["source.rs", "source.ts", "source.py", "source.txt"] {
+            for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+                let mut reference = engine.session(Some(path), None, theme).unwrap().unwrap();
+                let mut session = engine
+                    .session_with_budget(Some(path), None, theme, &ledger)
+                    .unwrap()
+                    .unwrap();
+                let lines = [
+                    "",
+                    "let value = 1;",
+                    "/*",
+                    "let value = 1;",
+                    "",
+                    "*/",
+                    "let value = 1;",
+                    "/*",
+                    "let value = 1;",
+                    "",
+                    "*/",
+                    "let value = 1;",
+                    "r###\"",
+                    "日本語",
+                    "/* foo */",
+                    "\"###",
+                    "\"\"\"",
+                    "let value = 1;",
+                    "\"\"\"",
+                ];
+                for line in lines {
+                    let expected = reference.highlight_line(line).unwrap();
+                    let result = session
+                        .highlight_line_with_budget(line, &ledger, Some(&mut cache))
+                        .unwrap()
+                        .unwrap();
+                    let HighlightedLine::Styled(mut spans) = expected else {
+                        unreachable!()
+                    };
+                    for span in &mut spans {
+                        span.byte_range.start += 1;
+                        span.byte_range.end += 1;
+                    }
+                    assert_eq!(&result.spans[..], spans);
+                    let bytes = spans.capacity() * size_of::<SyntaxSpan>();
+                    assert_eq!(
+                        result.lease.as_ref().map(DerivedMemoryLease::bytes),
+                        Some(bytes)
+                    );
+                    // 逆参照のある ParseState は Oniguruma の領域ポインタも比較するため、
+                    // 独立に読んだ状態の一致は scope と後続行の span で検証する。
+                    assert_eq!(reference.state.highlight, session.state.highlight);
+                }
+            }
+        }
+        assert_eq!(cache.entries.len(), SyntaxCache::SLOTS);
+        drop(cache);
+        assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
+    }
+
+    #[test]
+    fn cached_context_replays_transitions_and_resets_after_skipped_input() {
+        let engine = SyntaxEngine::new().unwrap();
+        let ledger = DerivedMemoryLedger::new();
+        let mut cache = SyntaxCache::new(&ledger).unwrap();
+        let open = || {
+            engine
+                .session(Some("a.rs"), None, ThemeChoice::Dark)
+                .unwrap()
+                .unwrap()
+        };
+        let mut old = open();
+        let mut new = open();
+        for line in ["/*", "let value = 1;", "*/", "let value = 1;"] {
+            let expected = old.highlight_line_inner(line, Some(&mut cache)).unwrap();
+            let entries = cache.entries.len();
+            let actual = new.highlight_line_inner(line, Some(&mut cache)).unwrap();
+            assert_eq!(actual, expected);
+            assert!(old.state == new.state);
+            assert_eq!(cache.entries.len(), entries);
+        }
+        old.highlight_line_inner("/*", Some(&mut cache)).unwrap();
+        old.reset_after_skipped_line();
+        assert_eq!(
+            old.highlight_line_inner("let value = 1;", Some(&mut cache))
+                .unwrap(),
+            open().highlight_line("let value = 1;").unwrap()
+        );
+    }
+
+    #[test]
+    fn ascii_grammar_matches_unicode_grammar_for_identifiers_and_literals() {
+        let unicode = SyntaxEngine::new().unwrap();
+        let ascii = SyntaxEngine::for_input(true).unwrap();
+        for path in [
+            "src/lib.rs",
+            "src/index.ts",
+            "src/app.tsx",
+            "src/go.go",
+            "data.json",
+            "lib.py",
+            "README.md",
+        ] {
+            let mut reference = unicode
+                .session(Some(path), None, ThemeChoice::Dark)
+                .unwrap()
+                .unwrap();
+            let mut session = ascii
+                .session(Some(path), None, ThemeChoice::Dark)
+                .unwrap()
+                .unwrap();
+            for line in [
+                "pub fn item_32<T: Copy>(value: T) -> T { value }",
+                "const $data = input.map(({ id, name }) => ({ id, name }));",
+                "type Props_1 = { readonly title: string };",
+                "export const Header = ({ title }: Props_1) => <div>{title}</div>;",
+                "const re = /[a-zA-Z_]+\\d+/gi;",
+                "let text = r##\"raw",
+                "foo.bar($abc123)",
+                "\"##;",
+                "/*",
+                "const $x = 42;",
+                " */",
+                "// _id = 99",
+            ] {
+                assert_eq!(
+                    session.highlight_line(line).unwrap(),
+                    reference.highlight_line(line).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn path_detection_does_not_read_repository_files() {
         let engine = SyntaxEngine::new().unwrap();
-        let syntax =
-            detect_syntax(&engine.assets.syntaxes, Some("not/on/disk/main.rs"), None).unwrap();
+        let syntax = detect_syntax(engine.syntaxes, Some("not/on/disk/main.rs"), None).unwrap();
         assert_eq!(syntax.name, "Rust");
     }
 
     #[test]
     fn detects_swift_typescript_and_jsx_family_extensions() {
         let engine = SyntaxEngine::new().unwrap();
-        let syntaxes = &engine.assets.syntaxes;
+        let syntaxes = engine.syntaxes;
         let cases = [
             ("main.swift", "Swift"),
             ("main.ts", "TypeScript"),
@@ -1294,7 +1903,7 @@ mod tests {
     fn shebang_is_used_only_as_fallback() {
         let engine = SyntaxEngine::new().unwrap();
         let syntax = detect_syntax(
-            &engine.assets.syntaxes,
+            engine.syntaxes,
             Some("script"),
             Some("#!/usr/bin/env python3"),
         )
@@ -1307,7 +1916,7 @@ mod tests {
         let engine = SyntaxEngine::new().unwrap();
         assert!(
             detect_syntax(
-                &engine.assets.syntaxes,
+                engine.syntaxes,
                 Some("unknown"),
                 Some("<?xml version=\"1.0\"?>"),
             )
@@ -1416,7 +2025,7 @@ mod tests {
         );
 
         let output = session
-            .highlight_line_with_budget(line, &ledger)
+            .highlight_line_with_budget(line, &ledger, None)
             .unwrap()
             .unwrap();
         let state_bytes =

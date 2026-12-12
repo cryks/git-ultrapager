@@ -420,7 +420,33 @@ fn analyze_block(lines: &[&str], whitespace: WhitespaceChoice) -> Result<BlockMe
     Ok(block)
 }
 
+// ASCII で複数 byte が一つの grapheme になるのは CRLF だけ。上限より長い入力は
+// 全体を走査せず、通常の iterator を上限の次の grapheme で打ち切る。
+fn single_byte_graphemes(input: &str) -> bool {
+    input.len() <= MAX_LINE_GRAPHEMES && input.is_ascii() && !input.as_bytes().contains(&b'\r')
+}
+
+pub(crate) fn bounded_grapheme_count(input: &str) -> usize {
+    if single_byte_graphemes(input) {
+        input.len()
+    } else {
+        input.graphemes(true).take(MAX_LINE_GRAPHEMES + 1).count()
+    }
+}
+
 fn analyze_line(input: &str, whitespace: WhitespaceChoice) -> Result<LineMetrics, SkipReason> {
+    if single_byte_graphemes(input) {
+        return Ok(LineMetrics {
+            input_bytes: input.len(),
+            scalar_count: input.len(),
+            grapheme_count: input.len(),
+            mapping_piece_count: if whitespace == WhitespaceChoice::Ignore {
+                input.len()
+            } else {
+                0
+            },
+        });
+    }
     let mut metrics = LineMetrics {
         input_bytes: input.len(),
         ..LineMetrics::default()
@@ -566,20 +592,27 @@ fn compute_preflighted(
     added: &[&str],
     whitespace: WhitespaceChoice,
 ) -> IntralineResult {
-    let mut normalized_old = Vec::with_capacity(removed.len());
-    for line in removed {
-        normalized_old.push(normalize_text(line, whitespace));
+    if let ([old], [new]) = (removed, added) {
+        return IntralineResult::Computed(vec![pair_lines(0, 0, old, new, whitespace)]);
     }
-    let mut normalized_new = Vec::with_capacity(added.len());
-    for line in added {
-        normalized_new.push(normalize_text(line, whitespace));
-    }
-
-    let operations = capture_diff_slices(Algorithm::Patience, &normalized_old, &normalized_new);
-    // Line alignment後に必要なのはindexだけである。Block全体のnormalized textをpair phaseまで残すと、
-    // preflightの2つのphaseが重なり、96 MiB leaseの前提が崩れる。
-    drop(normalized_old);
-    drop(normalized_new);
+    let operations = match whitespace {
+        WhitespaceChoice::Show => capture_diff_slices(Algorithm::Patience, removed, added),
+        WhitespaceChoice::Ignore => {
+            // Preflight は行の対応付けと pair 計算のうち大きい方だけを確保する。
+            // 正規化した全文は index が確定するこのスコープで解放する。
+            let normalized = |lines: &[&str]| {
+                lines
+                    .iter()
+                    .map(|line| normalize_text(line, whitespace))
+                    .collect::<Vec<_>>()
+            };
+            capture_diff_slices(
+                Algorithm::Patience,
+                &normalized(removed),
+                &normalized(added),
+            )
+        }
+    };
 
     let mut pairs = Vec::with_capacity(removed.len().min(added.len()));
     for operation in operations {
@@ -590,13 +623,7 @@ fn compute_preflighted(
                 len,
             } => {
                 for delta in 0..len {
-                    pairs.push(pair_lines(
-                        old_index + delta,
-                        new_index + delta,
-                        removed[old_index + delta],
-                        added[new_index + delta],
-                        whitespace,
-                    ));
+                    pairs.push(unchanged_pair(old_index + delta, new_index + delta));
                 }
             }
             DiffOp::Replace {
@@ -623,6 +650,15 @@ fn compute_preflighted(
     IntralineResult::Computed(pairs)
 }
 
+fn unchanged_pair(old_index: usize, new_index: usize) -> LinePairDiff {
+    LinePairDiff {
+        old_index,
+        new_index,
+        old_changed: Vec::new(),
+        new_changed: Vec::new(),
+    }
+}
+
 fn pair_lines(
     old_index: usize,
     new_index: usize,
@@ -630,44 +666,111 @@ fn pair_lines(
     new: &str,
     whitespace: WhitespaceChoice,
 ) -> LinePairDiff {
+    if old == new {
+        return unchanged_pair(old_index, new_index);
+    }
+    if single_byte_graphemes(old) && single_byte_graphemes(new) {
+        return match whitespace {
+            WhitespaceChoice::Show => changed_pair(
+                old_index,
+                new_index,
+                capture_diff_slices(Algorithm::Myers, old.as_bytes(), new.as_bytes()),
+                std::convert::identity,
+                std::convert::identity,
+            ),
+            WhitespaceChoice::Ignore => {
+                diff_pair_units(old_index, new_index, &ascii_words(old), &ascii_words(new))
+            }
+        };
+    }
     let old_comparable = ComparableLine::new(old, whitespace);
     let new_comparable = ComparableLine::new(new, whitespace);
     if old_comparable.text == new_comparable.text {
-        return LinePairDiff {
-            old_index,
-            new_index,
-            old_changed: Vec::new(),
-            new_changed: Vec::new(),
-        };
+        return unchanged_pair(old_index, new_index);
     }
 
-    // Ignore modeではGitのword-diffに近い粒度へまとめる。Show modeはchanged whitespaceを個別表示
-    // する契約を持つため、従来どおりgrapheme単位を保つ。どちらもoriginal byte rangeをunitへ持たせ、
-    // 正規化で除外した行頭・行末spaceや縮約したrunをchanged spanへ混ぜない。
-    let old_units = old_comparable.diff_units(whitespace);
-    let new_units = new_comparable.diff_units(whitespace);
-    let operations = capture_diff_slices(Algorithm::Myers, &old_units, &new_units);
+    diff_pair_units(
+        old_index,
+        new_index,
+        &old_comparable.diff_units(whitespace),
+        &new_comparable.diff_units(whitespace),
+    )
+}
+
+fn diff_pair_units(
+    old_index: usize,
+    new_index: usize,
+    old: &[DiffUnit<'_>],
+    new: &[DiffUnit<'_>],
+) -> LinePairDiff {
+    changed_pair(
+        old_index,
+        new_index,
+        capture_diff_slices(Algorithm::Myers, old, new),
+        |r| original_range(old, r),
+        |r| original_range(new, r),
+    )
+}
+
+/// 1 byte が必ず 1 grapheme の時だけ、正規化した文字列を作らず元の範囲を直接持つ。
+/// 空白を比較する時の値は 1 space でも、差分は run 全体に戻す。
+fn ascii_words(input: &str) -> Vec<DiffUnit<'_>> {
+    let bytes = input.as_bytes();
+    let (mut cursor, end) = normalized_content_bounds(input);
+    let mut words = Vec::with_capacity(end - cursor);
+    while cursor < end {
+        let start = cursor;
+        cursor += 1;
+        let text = if matches!(bytes[start], b' ' | b'\t') {
+            while cursor < end && matches!(bytes[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            " "
+        } else {
+            if ascii_identifier(bytes[start]) {
+                while cursor < end && ascii_identifier(bytes[cursor]) {
+                    cursor += 1;
+                }
+            }
+            &input[start..cursor]
+        };
+        words.push(DiffUnit {
+            text,
+            original: start..cursor,
+        });
+    }
+    words
+}
+
+fn ascii_identifier(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn original_range(units: &[DiffUnit<'_>], range: Range<usize>) -> Range<usize> {
+    units[range.start].original.start..units[range.end - 1].original.end
+}
+
+fn changed_pair(
+    old_index: usize,
+    new_index: usize,
+    operations: Vec<DiffOp>,
+    original_old: impl Fn(Range<usize>) -> Range<usize>,
+    original_new: impl Fn(Range<usize>) -> Range<usize>,
+) -> LinePairDiff {
     let mut old_changed = Vec::with_capacity(operations.len());
     let mut new_changed = Vec::with_capacity(operations.len());
 
     for operation in operations {
-        match operation {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => push_span(&mut old_changed, &old_units, old_index, old_len),
-            DiffOp::Insert {
-                new_index, new_len, ..
-            } => push_span(&mut new_changed, &new_units, new_index, new_len),
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                push_span(&mut old_changed, &old_units, old_index, old_len);
-                push_span(&mut new_changed, &new_units, new_index, new_len);
-            }
+        if matches!(operation, DiffOp::Equal { .. }) {
+            continue;
+        }
+        let old = operation.old_range();
+        if !old.is_empty() {
+            old_changed.push(original_old(old));
+        }
+        let new = operation.new_range();
+        if !new.is_empty() {
+            new_changed.push(original_new(new));
         }
     }
 
@@ -724,16 +827,9 @@ struct PendingWord {
 impl ComparableLine {
     fn new(input: &str, whitespace: WhitespaceChoice) -> Self {
         if whitespace == WhitespaceChoice::Show {
-            let grapheme_count = input.graphemes(true).count();
-            let mut original_ranges = Vec::with_capacity(grapheme_count);
-            original_ranges.extend(
-                input
-                    .grapheme_indices(true)
-                    .map(|(start, grapheme)| start..start + grapheme.len()),
-            );
             return Self {
                 text: input.to_owned(),
-                original_ranges,
+                original_ranges: Vec::new(),
             };
         }
 
@@ -769,15 +865,12 @@ impl ComparableLine {
 
     fn diff_units(&self, whitespace: WhitespaceChoice) -> Vec<DiffUnit<'_>> {
         if whitespace == WhitespaceChoice::Show {
-            return self
-                .text
-                .graphemes(true)
-                .zip(&self.original_ranges)
-                .map(|(text, original)| DiffUnit {
-                    text,
-                    original: original.clone(),
-                })
-                .collect();
+            let mut units = Vec::with_capacity(self.text.graphemes(true).count());
+            units.extend(self.text.grapheme_indices(true).map(|(i, text)| DiffUnit {
+                text,
+                original: i..i + text.len(),
+            }));
+            return units;
         }
 
         let mut units = Vec::with_capacity(self.original_ranges.len());
@@ -845,10 +938,7 @@ fn push_pending_word<'a>(
 // 異なる設定を参照し得るため、`diff.wordRegex`には依存しない。Gitの`.`相当もscalarではなく
 // graphemeで止め、結合文字やZWJ emojiの途中をbackground spanの境界にしない。
 fn word_class(grapheme: &str) -> Option<WordClass> {
-    if grapheme
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || character == '_')
-    {
+    if grapheme.bytes().all(ascii_identifier) {
         return Some(WordClass::AsciiIdentifier);
     }
 
@@ -946,19 +1036,6 @@ fn normalized_content_bounds(input: &str) -> (usize, usize) {
     (content_start, content_end)
 }
 
-fn push_span(spans: &mut Vec<Range<usize>>, units: &[DiffUnit<'_>], index: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let Some(last_index) = index.checked_add(len - 1) else {
-        return;
-    };
-    let (Some(first), Some(last)) = (units.get(index), units.get(last_index)) else {
-        return;
-    };
-    spans.push(first.original.start..last.original.end);
-}
-
 fn merge_adjacent(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
     spans.sort_by_key(|range| range.start);
@@ -1024,6 +1101,41 @@ pub fn visualize_changed_whitespace(text: &str, tab_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_byte_changes_match_grapheme_coordinates_and_accounting() {
+        let cases = [
+            "",
+            " ",
+            "a\tb",
+            " a   b ",
+            "\tfoo\t \t_bar2 + foo ",
+            "foo _bar2\t+foo",
+            "1a.23,$x=__;",
+            "foo_1(x);",
+            "abababa",
+            "\r\n",
+            "x\r\ny",
+            "あ🦀",
+        ];
+        for old in cases {
+            assert_eq!(bounded_grapheme_count(old), old.graphemes(true).count());
+            let metrics = analyze_line(old, WhitespaceChoice::Ignore).unwrap();
+            assert_eq!(metrics.grapheme_count, old.graphemes(true).count());
+            assert_eq!(metrics.scalar_count, old.chars().count());
+            for new in cases {
+                for mode in [WhitespaceChoice::Show, WhitespaceChoice::Ignore] {
+                    let a = ComparableLine::new(old, mode);
+                    let b = ComparableLine::new(new, mode);
+                    let expected = diff_pair_units(0, 0, &a.diff_units(mode), &b.diff_units(mode));
+                    let pair = pair_lines(0, 0, old, new, mode);
+                    assert_eq!(pair.old_changed.capacity(), expected.old_changed.capacity());
+                    assert_eq!(pair.new_changed.capacity(), expected.new_changed.capacity());
+                    assert_eq!(pair, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn whitespace_normalization_keeps_token_boundaries() {

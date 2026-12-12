@@ -2721,7 +2721,7 @@ impl<'document> DocumentSearchSource<'document> {
     fn new(document: &'document DocumentSnapshot) -> Self {
         Self {
             document,
-            bounded_reader: BoundedDocumentTextReader::new(),
+            bounded_reader: BoundedDocumentTextReader::for_search(),
         }
     }
 }

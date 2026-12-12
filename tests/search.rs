@@ -695,3 +695,44 @@ fn backward_exhaustion_never_enters_pending_state() {
     assert!(result.found.is_none());
     assert!(result.forward_resume.is_none());
 }
+
+#[test]
+fn anchored_scans_match_whole_line_regex_ordinals() {
+    let text = "AAA,Ab界,,abK123123";
+    let lines = [SearchLine::new(0, text)];
+    for pattern in [
+        "AA", "Ab界", ",", "123", "ab", "k", ".", "A+", ".*", "^", "$", r"\b", "",
+    ] {
+        let compiled = compile_smart_case(pattern).unwrap();
+        let matches: Vec<_> = compiled
+            .regex()
+            .find_iter(text)
+            .map(|m| m.range())
+            .collect();
+        for offset in 0..=text.len() {
+            for direction in [SearchDirection::Forward, SearchDirection::Backward] {
+                let mut expected: Vec<_> = matches
+                    .iter()
+                    .filter(|m| match direction {
+                        SearchDirection::Forward => m.start >= offset,
+                        SearchDirection::Backward => m.end <= offset,
+                    })
+                    .cloned()
+                    .collect();
+                if direction == SearchDirection::Backward {
+                    expected.reverse();
+                }
+                for ordinal in [1, 2, 4] {
+                    let request =
+                        ScanRequest::new(direction, SearchAnchor::at(0, offset), count(ordinal));
+                    let result = scan_lines(&compiled, &lines, request);
+                    assert_eq!(
+                        result.found.map(|m| m.byte_range).as_ref(),
+                        expected.get(ordinal - 1),
+                        "{pattern:?} at {offset} {direction:?} #{ordinal}"
+                    );
+                }
+            }
+        }
+    }
+}

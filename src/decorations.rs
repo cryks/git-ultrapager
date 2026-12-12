@@ -2,8 +2,8 @@
 //!
 //! `DecorationSet` は`LineId`ごとにfull logical-line byte rangeを保持する。Source本文を扱う
 //! syntect/intralineのoffsetにはdiff marker 1 byteを加えてから格納し、layout後のtab展開や折り返しは
-//! rendererが`VisualRow::rendered_ranges_for_logical`で解決する。Syntaxはsnapshotをstable ID順に
-//! decodeし、1つのreader bufferを全hunkで再利用する。Intralineだけはline数・byte数・grapheme数を
+//! rendererが`VisualRow::rendered_ranges_for_logical`で解決する。Syntaxの状態はhunk内だけで継続し、
+//! 独立して計算した範囲もstable ID順に連結する。Intralineだけはline数・byte数・grapheme数を
 //! cap内と確認した1 change blockをowned textへcopyする。Raw input、parser identity、viewportは
 //! 所有しない。Interactive時にinstalled full result、次のfull result、priority partial、wrap cacheが
 //! 同時に存在しても合計256 MiB以内となるよう、各resultへ固定shareを割り当てる。
@@ -14,46 +14,47 @@ use std::ops::Deref;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use thiserror::Error;
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bounded_text::{
     BoundedDocumentTextReader, BoundedTextError, BoundedTextRead, MAX_EAGER_TEXT_RAW_BYTES,
 };
-use crate::cli::WhitespaceChoice;
+use crate::cli::{ThemeChoice, WhitespaceChoice};
 use crate::derived_memory::{
     DerivedMemoryError, DerivedMemoryLease, DerivedMemoryLedger, DerivedMemoryPool,
     NEXT_DECORATION_MEMORY_BYTES, PRIORITY_DECORATION_MEMORY_BYTES,
 };
 use crate::document::{
     DocumentError, DocumentLineMetadata, DocumentLineMetadataReader, DocumentRevision,
-    DocumentSnapshot, LineDisplayLength, OwnedDocumentLine,
+    DocumentSnapshot, LineDisplayLength, OwnedDocumentLine, PreparedLine,
 };
 use crate::highlight::{
-    BudgetedHighlightedLine, HighlightError, HighlightedLine, SyntaxEngine, SyntaxSession,
-    SyntaxSpan,
+    BudgetedHighlightedLine, HighlightError, MAX_CONTINUATION_INFERENCE_LINES, SyntaxCache,
+    SyntaxEngine, SyntaxSession, SyntaxSpan, SyntaxSpans,
 };
 use crate::intraline::{
     BudgetedIntralineResult, IntralineResult, LinePairDiff, MAX_BLOCK_BYTES, MAX_BLOCK_GRAPHEMES,
-    MAX_CHANGED_LINES, MAX_LINE_GRAPHEMES, compute_refs_with_budget,
+    MAX_CHANGED_LINES, MAX_LINE_GRAPHEMES, bounded_grapheme_count, compute_refs_with_budget,
 };
 use crate::model::{ChangeStatus, CommitId, FileId, HunkId, HunkKind, LineId, LineKind};
 use crate::structure_store::{
-    FileIdRange, StoredFileRef, StoredHunk, StructureMetadataReader, StructureReader,
+    FileIdRange, HunkIdRange, StoredFileRef, StoredHunk, StructureMetadataReader, StructureReader,
     StructureStoreError,
 };
 use crate::text::MAX_SYNTAX_LINE_BYTES;
 use crate::theme::{ColorLevel, Theme};
 
+mod parallel;
+
 /// Syntax上限はsource本文に適用するため、bounded readerへはdiff marker 1 byteを加えて渡す。
 const MAX_SYNTAX_DISPLAY_BYTES: usize = MAX_SYNTAX_LINE_BYTES + 1;
+const MAX_CACHED_DISPLAY_BYTES: usize = 64 * 1024;
 /// Prefix推定は各hunkから同一file・各sideの後続32行・64 KiBまでとし、候補context数との積で
 /// 計算量を固定する。
-const MAX_CONTINUATION_INFERENCE_LINES: usize = 32;
 const MAX_CONTINUATION_INFERENCE_BYTES: usize = 64 * 1024;
 /// Intralineのblock byte上限もsource本文だけを数える。1 lineの復元上限にはmarkerを含める。
 const MAX_INTRALINE_LINE_DISPLAY_BYTES: usize = MAX_BLOCK_BYTES + 1;
@@ -66,7 +67,55 @@ const DERIVED_PRIORITY_RESULT_BUDGET_BYTES: usize = PRIORITY_DECORATION_MEMORY_B
 /// [`Self::compute_range`]を呼ぶため、この値をstream lifetimeで保持してfileごとのbundle再読込を避ける。
 /// Syntax初期化failureも`OnceLock`へ保存し、各resultのwarningへ同じfailureを写す。
 pub struct DecorationComputer {
-    engine: OnceLock<Result<SyntaxEngine, HighlightError>>,
+    ascii: OnceLock<Result<SyntaxEngine, HighlightError>>,
+    unicode: OnceLock<Result<SyntaxEngine, HighlightError>>,
+    last: Mutex<Option<PreviousDecorations>>,
+}
+
+/// 同じ snapshot の有効な公開結果だけを参照する。最後の所有者と一緒に payload が
+/// 解放されるため、次の request を待つ間に workspace や result pool を占有しない。
+#[derive(Clone)]
+struct PreviousDecorations {
+    revision: DocumentRevision,
+    range: Option<Range<usize>>,
+    theme: ThemeChoice,
+    level: ColorLevel,
+    whitespace: Option<WhitespaceChoice>,
+    budget: usize,
+    bytes: usize,
+    data: Weak<DecorationData>,
+}
+
+impl PreviousDecorations {
+    fn matches(&self, context: &DecorationContext<'_>, scope: &DecorationScope) -> bool {
+        self.revision == context.document.revision()
+            && self.range == scope.line_range
+            && self.theme == context.theme.choice()
+            && self.level == context.theme.color_level()
+            && self.data.strong_count() != 0
+    }
+
+    fn acquire(
+        &self,
+        ledger: &DerivedMemoryLedger,
+        pool: DerivedMemoryPool,
+        whitespace: WhitespaceChoice,
+    ) -> Option<BudgetedDecorationSet> {
+        // Priority と full が同じ payload を参照する間も各 pool が独立に所有権を移せるよう、
+        // 参照を強める前に送り先の全容量を確保する。
+        let lease = ledger.reserve(pool, self.bytes).ok()?;
+        let data = self.data.upgrade()?;
+        Some(BudgetedDecorationSet {
+            set: DecorationSet {
+                data,
+                whitespace: self.whitespace.unwrap_or(whitespace),
+                approximate_bytes: self.bytes,
+                truncated: false,
+            },
+            has_change_pairs: self.whitespace.is_some(),
+            lease,
+        })
+    }
 }
 
 impl DecorationComputer {
@@ -74,8 +123,74 @@ impl DecorationComputer {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            engine: OnceLock::new(),
+            ascii: OnceLock::new(),
+            unicode: OnceLock::new(),
+            last: Mutex::new(None),
         }
+    }
+
+    fn syntax<'a>(&'a self, document: &DocumentSnapshot, theme: &Theme) -> SyntaxAvailability<'a> {
+        if theme.color_level() == ColorLevel::None {
+            return SyntaxAvailability::Disabled;
+        }
+        let ascii = document.line_snapshot().raw_ascii;
+        let cell = if ascii { &self.ascii } else { &self.unicode };
+        match cell.get_or_init(|| SyntaxEngine::for_input(ascii)) {
+            Ok(engine) => SyntaxAvailability::Ready(engine),
+            Err(error) => SyntaxAvailability::Failed(error),
+        }
+    }
+
+    fn compute_cached(
+        &self,
+        context: DecorationContext<'_>,
+        scope: DecorationScope,
+    ) -> Result<Option<BudgetedDecorationSet>, DecorationComputeError> {
+        if (context.cancelled)() {
+            return Ok(None);
+        }
+        // Hunk が一つなら priority の走査範囲は full と一致する。途中で上限に
+        // 達した結果は共有せず、full の大きな予算で改めて計算する。
+        let full_range = scope.priority_hunk.is_none()
+            || (scope.priority_hunk == Some(HunkId::new(0))
+                && context.document.structure().visible_counts()?.hunks == 1);
+        let previous = lock_unpoisoned(&self.last)
+            .as_ref()
+            .filter(|previous| previous.matches(&context, &scope))
+            .cloned();
+        if full_range
+            && let Some(previous) = &previous
+            && previous.budget <= scope.budget
+            && context.ledger.snapshot().reserved_bytes(scope.pool)
+                <= scope.pool.limit_bytes() - scope.budget
+            && previous
+                .whitespace
+                .is_none_or(|mode| mode == context.whitespace)
+            && let Some(hit) = previous.acquire(context.ledger, scope.pool, context.whitespace)
+        {
+            return Ok(Some(hit));
+        }
+        let range = scope.line_range.clone();
+        let budget = scope.budget;
+        let result = DecorationSet::compute_internal(context, scope, previous)?;
+        if full_range
+            && let Some(completed) = &result
+            && !completed.is_truncated()
+            && completed.warning().is_none()
+            && !completed.is_empty()
+        {
+            *lock_unpoisoned(&self.last) = Some(PreviousDecorations {
+                revision: context.document.revision(),
+                range,
+                theme: context.theme.choice(),
+                level: context.theme.color_level(),
+                whitespace: completed.has_change_pairs.then_some(context.whitespace),
+                budget,
+                bytes: completed.approximate_bytes(),
+                data: Arc::downgrade(&completed.data),
+            });
+        }
+        Ok(result)
     }
 
     /// Document全体のrich unified hunkを計算する。
@@ -130,7 +245,6 @@ impl DecorationComputer {
             budget,
             pool: DerivedMemoryPool::NextDecoration,
             priority_hunk: None,
-            only_priority: false,
             line_range,
             structure_cursor: Some(structure_cursor.clone()),
         };
@@ -146,14 +260,7 @@ impl DecorationComputer {
             .finish()
             .into_unbudgeted());
         }
-        let syntax = if theme.color_level() == ColorLevel::None {
-            SyntaxAvailability::Disabled
-        } else {
-            match self.engine.get_or_init(SyntaxEngine::new) {
-                Ok(engine) => SyntaxAvailability::Ready(engine),
-                Err(error) => SyntaxAvailability::Failed(error),
-            }
-        };
+        let syntax = self.syntax(document, theme);
         let cancelled = || false;
         let context = DecorationContext {
             document,
@@ -162,8 +269,9 @@ impl DecorationComputer {
             syntax,
             ledger: &ledger,
             cancelled: &cancelled,
+            preview: None,
         };
-        match DecorationSet::compute_internal(context, scope)? {
+        match self.compute_cached(context, scope)? {
             Some(result) => Ok(result.into_unbudgeted()),
             // Predicateはfalse固定で、同期pathではcancelされない。型上のNoneだけ空setへ写す。
             None => Ok(DecorationSet::default()),
@@ -197,7 +305,7 @@ pub enum DecorationComputeError {
 /// 1 logical lineへ適用するdecorations。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineDecoration {
-    syntax: Vec<SyntaxSpan>,
+    syntax: SyntaxSpans,
     intraline: Vec<Range<usize>>,
 }
 
@@ -215,7 +323,7 @@ impl LineDecoration {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DecorationEntry {
     line_id: LineId,
     decoration: LineDecoration,
@@ -224,15 +332,20 @@ struct DecorationEntry {
 /// 1 immutable document snapshotに対応するderived decoration集合。
 ///
 /// Entryは`LineId`昇順のflat `Vec`に置く。Hash tableのbucket/control allocationを見積もる必要がなく、
-/// rendererのlookupはbinary searchで`O(log decorated_lines)`となる。このpayloadはCloneできず、
-/// interactive経路では[`BudgetedDecorationSet`]または[`AppliedDecorationSet`]だけが所有する。
+/// rendererのlookupはbinary searchで`O(log decorated_lines)`となる。Interactive経路で同じ
+/// payloadを共有する場合も、所有者ごとに独立したleaseを持つ。
 #[derive(Debug, PartialEq, Eq)]
 pub struct DecorationSet {
-    revision: Option<DocumentRevision>,
-    lines: Vec<DecorationEntry>,
+    data: Arc<DecorationData>,
     whitespace: WhitespaceChoice,
     approximate_bytes: usize,
     truncated: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DecorationData {
+    revision: Option<DocumentRevision>,
+    lines: Vec<DecorationEntry>,
     warning: Option<String>,
     warning_fallback: Option<&'static str>,
 }
@@ -280,6 +393,7 @@ impl DecorationSet {
     fn compute_internal(
         context: DecorationContext<'_>,
         scope: DecorationScope,
+        previous: Option<PreviousDecorations>,
     ) -> Result<Option<BudgetedDecorationSet>, DecorationComputeError> {
         let mut builder = DecorationBuilder::new(
             context.document.revision(),
@@ -288,6 +402,7 @@ impl DecorationSet {
             scope.pool,
             scope.budget,
         )?;
+        builder.previous = previous;
         let mut readers = DecorationReaders::new(context.ledger)?;
         let mut structure_reader = StructureReader::new();
         let mut metadata_reader = StructureMetadataReader::new();
@@ -307,13 +422,10 @@ impl DecorationSet {
                     DecorationStep::Cancelled => return Ok(None),
                 }
             }
-            if scope.only_priority {
-                return Ok(Some(builder.finish()));
-            }
-        } else if scope.only_priority {
             return Ok(Some(builder.finish()));
         }
 
+        let mut parallel_after = parallel::start_line(&context, &scope);
         let cursor = match scope.structure_cursor {
             Some(cursor) => cursor,
             None => ScopedStructureCursor::new(
@@ -357,10 +469,7 @@ impl DecorationSet {
                     syntax_failure_recorded = true;
                 }
                 let file_metadata = file.metadata();
-                for hunk_id in file.hunks.iter() {
-                    if Some(hunk_id) == scope.priority_hunk {
-                        continue;
-                    }
+                for hunk_id in cursor.hunks_in_file(file.hunks) {
                     if (context.cancelled)() {
                         return Ok(None);
                     }
@@ -374,6 +483,12 @@ impl DecorationSet {
                     };
                     if hunk.kind != HunkKind::Unified {
                         continue;
+                    }
+                    if parallel_after.is_some_and(|start| hunk.span.start.get() >= start) {
+                        parallel_after = None;
+                        if parallel::decorate_tail(&mut builder, context, &cursor, hunk)? {
+                            break 'commits;
+                        }
                     }
                     match decorate_one_hunk(&mut builder, &context, file, hunk, &mut readers)? {
                         DecorationStep::Continue => {}
@@ -389,10 +504,11 @@ impl DecorationSet {
     /// Lineにdecorationsがあれば返す。
     #[must_use]
     pub fn line(&self, id: LineId) -> Option<&LineDecoration> {
-        self.lines
+        self.data
+            .lines
             .binary_search_by_key(&id, |entry| entry.line_id)
             .ok()
-            .and_then(|index| self.lines.get(index))
+            .and_then(|index| self.data.lines.get(index))
             .map(|entry| &entry.decoration)
     }
 
@@ -402,13 +518,13 @@ impl DecorationSet {
     /// open file/hunkのfallback化やgutter boundsが変わり得るため一致しない。
     #[must_use]
     pub fn belongs_to(&self, document: &DocumentSnapshot) -> bool {
-        self.revision.as_ref() == Some(&document.revision())
+        self.data.revision.as_ref() == Some(&document.revision())
     }
 
     /// Decoration spanを1つも保持していないかを返す。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.data.lines.is_empty()
     }
 
     /// Intraline rangeを計算したwhitespace modeを返す。
@@ -432,7 +548,7 @@ impl DecorationSet {
     /// Syntax failure、intraline cap、budget省略のsummaryを返す。
     #[must_use]
     pub fn warning(&self) -> Option<&str> {
-        self.warning.as_deref().or(self.warning_fallback)
+        self.data.warning.as_deref().or(self.data.warning_fallback)
     }
 }
 
@@ -443,6 +559,7 @@ impl DecorationSet {
 #[derive(Debug)]
 pub struct BudgetedDecorationSet {
     set: DecorationSet,
+    has_change_pairs: bool,
     lease: DerivedMemoryLease,
 }
 
@@ -461,7 +578,7 @@ impl BudgetedDecorationSet {
 
     /// Direct/snapshot testのようにsession共有台帳を使わないcallerへpayloadだけを返す。
     fn into_unbudgeted(self) -> DecorationSet {
-        let Self { set, lease } = self;
+        let Self { set, lease, .. } = self;
         drop(lease);
         set
     }
@@ -514,6 +631,7 @@ impl AppliedDecorationSet {
         let BudgetedDecorationSet {
             set: replacement_set,
             lease: mut replacement_lease,
+            ..
         } = replacement;
         let mut current_set = Some(std::mem::take(&mut self.set));
         let transition =
@@ -552,14 +670,32 @@ fn decorate_one_hunk(
     hunk: StoredHunk,
     readers: &mut DecorationReaders,
 ) -> Result<DecorationStep, DecorationComputeError> {
-    if let SyntaxAvailability::Ready(engine) = context.syntax
-        && !decorate_syntax_hunk(builder, engine, file, hunk, context, readers)?
+    let step = match context.syntax {
+        SyntaxAvailability::Ready(engine) => {
+            decorate_syntax_hunk(builder, engine, file, hunk, context, readers)?
+        }
+        SyntaxAvailability::Reused(data) => builder.copy_hunk_syntax(data, context, hunk),
+        SyntaxAvailability::Failed(_) | SyntaxAvailability::Disabled => DecorationStep::Continue,
+    };
+    if !matches!(step, DecorationStep::Continue) {
+        return Ok(step);
+    }
+    // 確定した unified hunk で片側が全行を消費したなら、反対側だけの行は
+    // 1 行もなく、削除と追加の組は作れない。構文色がない時は metadata 検証と
+    // 行ごとのキャンセル判定を担う唯一の走査なので省略しない。
+    let body_lines = hunk
+        .span
+        .end_exclusive
+        .map(|end| end - hunk.header_line.get() - 1);
+    if matches!(
+        context.syntax,
+        SyntaxAvailability::Ready(_) | SyntaxAvailability::Reused(_)
+    ) && [hunk.old_range, hunk.new_range]
+        .into_iter()
+        .flatten()
+        .any(|side| side.count == 0 || Some(side.count) == body_lines)
     {
-        return Ok(if (context.cancelled)() {
-            DecorationStep::Cancelled
-        } else {
-            DecorationStep::Stop
-        });
+        return Ok(DecorationStep::Continue);
     }
     if !decorate_intraline_hunk(
         builder,
@@ -602,6 +738,21 @@ impl DecorationReaders {
             eager_accounted: 0,
             streaming_accounted: 0,
         })
+    }
+
+    fn read_syntax<'a>(
+        &'a mut self,
+        prepared: &PreparedLine<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<BoundedTextRead<'a>, BoundedTextError> {
+        let metadata = prepared.metadata();
+        if metadata.display_len.exceeds(MAX_SYNTAX_DISPLAY_BYTES)
+            || !self.reserve_text_read(metadata)
+        {
+            return Ok(BoundedTextRead::Oversized { metadata });
+        }
+        self.text
+            .read_prepared(prepared, MAX_SYNTAX_DISPLAY_BYTES, cancelled)
     }
 
     /// Bounded readerがworker lifetimeで保持する再利用bufferを、raw/display metadataだけで先に計上する。
@@ -664,23 +815,30 @@ impl DecorationReaders {
 
 /// 1回のdecorations計算で共有するimmutable input。Hunk helperへ個別に渡さず、cancel判定と
 /// syntax engineの組を同じsnapshotへ固定する。
+#[derive(Clone, Copy)]
 struct DecorationContext<'input> {
     document: &'input DocumentSnapshot,
     theme: &'input Theme,
     whitespace: WhitespaceChoice,
     syntax: SyntaxAvailability<'input>,
     ledger: &'input DerivedMemoryLedger,
-    cancelled: &'input dyn Fn() -> bool,
+    cancelled: &'input (dyn Fn() -> bool + Sync),
+    preview: Option<ViewportPreview<'input>>,
 }
 
-/// Derived budgetと走査範囲。`only_priority`はpartial response専用で、指定hunkを処理した後に
-/// document全体へ進まない。
+#[derive(Clone, Copy)]
+struct ViewportPreview<'a> {
+    through: LineId,
+    input_pending: bool,
+    publish: &'a dyn Fn(BudgetedDecorationSet),
+}
+
+/// Derived budget と走査範囲。priority response は指定した hunk だけを走査する。
 #[derive(Clone)]
 struct DecorationScope {
     budget: usize,
     pool: DerivedMemoryPool,
     priority_hunk: Option<HunkId>,
-    only_priority: bool,
     /// `None`はbackground full scan。`Some`はdirect writerが閉じたfile範囲だけを要求する。
     line_range: Option<Range<usize>>,
     /// Synchronous経路でsyntax初期化判定と本計算に同じseek結果を渡す。Worker経路では未計算。
@@ -696,6 +854,7 @@ struct DecorationScope {
 struct ScopedStructureCursor {
     commits: Range<u64>,
     files: Range<u64>,
+    hunks: Range<u64>,
 }
 
 impl ScopedStructureCursor {
@@ -709,6 +868,7 @@ impl ScopedStructureCursor {
             return Ok(Self {
                 commits: 0..counts.commits,
                 files: 0..counts.files,
+                hunks: 0..counts.hunks,
             });
         };
         let start = u64::try_from(line_range.start).map_err(|_| {
@@ -726,7 +886,14 @@ impl ScopedStructureCursor {
         Ok(Self {
             commits,
             files: files.start()..files.end_exclusive(),
+            hunks: 0..counts.hunks,
         })
+    }
+
+    fn hunks_in_file(&self, hunks: HunkIdRange) -> impl Iterator<Item = HunkId> {
+        let start = self.hunks.start.max(hunks.start());
+        let end = self.hunks.end.min(hunks.end_exclusive());
+        (start..end).map(HunkId::new)
     }
 
     fn files_in_commit(
@@ -771,19 +938,17 @@ fn scope_has_rich_hunk(
 enum SyntaxAvailability<'engine> {
     Disabled,
     Ready(&'engine SyntaxEngine),
+    Reused(&'engine DecorationData),
     Failed(&'engine HighlightError),
 }
 
 impl Default for DecorationSet {
     fn default() -> Self {
         Self {
-            revision: None,
-            lines: Vec::new(),
+            data: Arc::default(),
             whitespace: WhitespaceChoice::Ignore,
             approximate_bytes: 0,
             truncated: false,
-            warning: None,
-            warning_fallback: None,
         }
     }
 }
@@ -795,149 +960,131 @@ fn decorate_syntax_hunk(
     hunk: StoredHunk,
     context: &DecorationContext<'_>,
     readers: &mut DecorationReaders,
-) -> Result<bool, DecorationComputeError> {
-    let old_path = file.old_path.or(file.new_path);
-    let new_path = file.new_path.or(file.old_path);
-    let mut old = None;
-    let mut new = None;
-    let mut old_opened = false;
-    let mut new_opened = false;
+) -> Result<DecorationStep, DecorationComputeError> {
+    // Whitespace は行の対応付けにだけ使う。前の結果は syntax を移す間だけ
+    // workspace で保持し、intraline を始める前に解放する。
+    if let Some(previous) = builder.previous.as_ref().and_then(|previous| {
+        previous.acquire(
+            builder.ledger,
+            DerivedMemoryPool::DecorationWorkspace,
+            context.whitespace,
+        )
+    }) {
+        return Ok(builder.copy_hunk_syntax(&previous.data, context, hunk));
+    }
+
+    let mut old = HunkSide::new(engine, context.theme, file.old_path.or(file.new_path));
+    let mut new = HunkSide::new(engine, context.theme, file.new_path.or(file.old_path));
     let use_old_context = file.status == ChangeStatus::Deleted;
 
-    if let Some(prefix) = collect_inference_prefix(context, file, hunk, SyntaxSide::Old, readers)? {
-        old = open_inferred_session(builder, engine, old_path, &prefix.lines, context.theme);
-        old_opened = true;
-    }
-    if (context.cancelled)() {
-        return Ok(false);
-    }
-    if let Some(prefix) = collect_inference_prefix(context, file, hunk, SyntaxSide::New, readers)? {
-        new = open_inferred_session(builder, engine, new_path, &prefix.lines, context.theme);
-        new_opened = true;
-    }
-    if (context.cancelled)() {
-        return Ok(false);
-    }
-
-    for raw_id in hunk_line_range(context.document, hunk) {
+    for (side, range, session) in [
+        (SyntaxSide::Old, hunk.old_range, &mut old),
+        (SyntaxSide::New, hunk.new_range, &mut new),
+    ] {
+        if range.is_some_and(|range| range.count == 0) {
+            continue;
+        }
+        if let Some(prefix) = collect_inference_prefix(context, file, hunk, side, readers)? {
+            session.open(
+                builder,
+                prefix.lines.first().map(String::as_str),
+                &prefix.lines,
+            );
+        }
         if (context.cancelled)() {
-            return Ok(false);
+            return Ok(DecorationStep::Cancelled);
+        }
+    }
+    let mut cache = SyntaxCache::new(builder.ledger);
+    let range = hunk_line_range(context.document, hunk);
+    let mut plan = parallel::LinePlan::new(builder, context, hunk, &range)?;
+    for raw_id in range {
+        if (context.cancelled)() {
+            return Ok(DecorationStep::Cancelled);
         }
         let line_id = LineId::new(raw_id);
-        let metadata = readers
+        let prepared = readers
             .metadata
-            .read(context.document, line_id)?
+            .prepare(context.document, line_id)?
             .ok_or(DecorationComputeError::MissingLine { line_id })?;
+        let metadata = prepared.metadata();
         if !is_source(metadata.kind) || metadata.hunk_id != Some(hunk.id) {
             continue;
         }
 
-        if metadata.display_len.exceeds(MAX_SYNTAX_DISPLAY_BYTES) {
-            builder.syntax_omitted = true;
-            reset_skipped_syntax_line(
-                builder,
-                engine,
-                metadata.kind,
-                old_path,
-                new_path,
-                context.theme,
-                &mut old_opened,
-                &mut old,
-                &mut new_opened,
-                &mut new,
-            );
-            continue;
-        }
-        if !readers.reserve_text_read(metadata) {
-            builder.syntax_omitted = true;
-            reset_skipped_syntax_line(
-                builder,
-                engine,
-                metadata.kind,
-                old_path,
-                new_path,
-                context.theme,
-                &mut old_opened,
-                &mut old,
-                &mut new_opened,
-                &mut new,
-            );
-            continue;
-        }
-
-        let (metadata, text) = match readers.text.read(
-            context.document,
-            line_id,
-            MAX_SYNTAX_DISPLAY_BYTES,
-            context.cancelled,
-        )? {
-            BoundedTextRead::Available { metadata, text } => (metadata, text),
-            BoundedTextRead::Oversized { metadata } => {
-                builder.syntax_omitted = true;
-                reset_skipped_syntax_line(
-                    builder,
-                    engine,
-                    metadata.kind,
-                    old_path,
-                    new_path,
-                    context.theme,
-                    &mut old_opened,
-                    &mut old,
-                    &mut new_opened,
-                    &mut new,
-                );
-                continue;
+        // 長大行は parser の一時領域だけで workspace の大半を使う。省略判定より先に
+        // 任意のキャッシュを手放し、読み取りと構文解析を優先する。
+        if metadata.display_len.exceeds(MAX_CACHED_DISPLAY_BYTES) {
+            cache = None;
+            for session in [&mut old.session, &mut new.session].into_iter().flatten() {
+                session.discard_replay();
             }
-            BoundedTextRead::Cancelled => return Ok(false),
+        }
+        let line = readers.read_syntax(&prepared, context.cancelled)?;
+        let BoundedTextRead::Available { text, .. } = line else {
+            if matches!(line, BoundedTextRead::Cancelled) {
+                return Ok(DecorationStep::Cancelled);
+            }
+            builder.syntax_omitted = true;
+            if matches!(metadata.kind, LineKind::Deletion | LineKind::Context) {
+                old.reset(builder);
+            }
+            if matches!(metadata.kind, LineKind::Addition | LineKind::Context) {
+                new.reset(builder);
+            }
+            continue;
         };
         let content = text.get(1..).unwrap_or_default();
         let selected = match metadata.kind {
-            LineKind::Deletion => open_and_advance_session(
-                builder,
-                engine,
-                old_path,
-                content,
-                context.theme,
-                &mut old_opened,
-                &mut old,
-            ),
-            LineKind::Addition => open_and_advance_session(
-                builder,
-                engine,
-                new_path,
-                content,
-                context.theme,
-                &mut new_opened,
-                &mut new,
-            ),
+            LineKind::Deletion => old.advance(builder, content, cache.as_mut()),
+            LineKind::Addition => new.advance(builder, content, cache.as_mut()),
             LineKind::Context => {
-                let old_line = open_and_advance_session(
-                    builder,
-                    engine,
-                    old_path,
-                    content,
-                    context.theme,
-                    &mut old_opened,
-                    &mut old,
-                );
-                let new_line = open_and_advance_session(
-                    builder,
-                    engine,
-                    new_path,
-                    content,
-                    context.theme,
-                    &mut new_opened,
-                    &mut new,
-                );
+                let old_line = old.advance(builder, content, cache.as_mut());
+                let new_line = new.advance(builder, content, cache.as_mut());
                 if use_old_context { old_line } else { new_line }
             }
             _ => continue,
         };
         if !builder.add_syntax(metadata.id, text.len(), selected) {
-            return Ok(false);
+            return Ok(DecorationStep::Stop);
+        }
+        if let Some(preview) = context.preview
+            && metadata.id == preview.through
+            && let Some(result) = builder.preview()
+        {
+            (preview.publish)(result);
+            if preview.input_pending {
+                return Ok(DecorationStep::Cancelled);
+            }
+        }
+        if let Some(plan) = &mut plan
+            && let Some(cut) = plan.boundary(raw_id, content)
+            && let Some(cache) = cache.as_ref()
+            && let Some(session) = parallel_session(metadata.kind, &old, &new)
+            && plan.decorate(builder, *context, metadata, session, cache, cut)?
+        {
+            return Ok(DecorationStep::Continue);
         }
     }
-    Ok(true)
+    Ok(DecorationStep::Continue)
+}
+
+fn parallel_session<'a, 'engine>(
+    kind: LineKind,
+    old: &'a HunkSide<'engine, '_>,
+    new: &'a HunkSide<'engine, '_>,
+) -> Option<&'a SyntaxSession<'engine>> {
+    match kind {
+        LineKind::Deletion => old.session.as_ref(),
+        LineKind::Addition => new.session.as_ref(),
+        // Context は両側を進める。文法も状態も合流していれば片側の検証で足りる。
+        LineKind::Context => {
+            let left = old.session.as_ref()?;
+            let right = new.session.as_ref()?;
+            left.same_state(right).then_some(right)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -992,10 +1139,11 @@ fn collect_inference_prefix(
             return Ok(None);
         }
         let line_id = LineId::new(raw_id);
-        let metadata = readers
+        let prepared = readers
             .metadata
-            .read(context.document, line_id)?
+            .prepare(context.document, line_id)?
             .ok_or(DecorationComputeError::MissingLine { line_id })?;
+        let metadata = prepared.metadata();
         let belongs_to_side = match side {
             SyntaxSide::Old => matches!(metadata.kind, LineKind::Deletion | LineKind::Context),
             SyntaxSide::New => matches!(metadata.kind, LineKind::Addition | LineKind::Context),
@@ -1028,9 +1176,8 @@ fn collect_inference_prefix(
         {
             return Ok(None);
         }
-        let text = match readers.text.read(
-            context.document,
-            line_id,
+        let text = match readers.text.read_prepared(
+            &prepared,
             MAX_SYNTAX_DISPLAY_BYTES,
             context.cancelled,
         )? {
@@ -1072,131 +1219,86 @@ fn continuation_leader_for_line(line: &str) -> Option<char> {
         .filter(|leader| matches!(leader, '*' | '>' | '|'))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reset_skipped_syntax_line<'engine>(
-    builder: &mut DecorationBuilder,
+struct HunkSide<'engine, 'file> {
     engine: &'engine SyntaxEngine,
-    kind: LineKind,
-    old_path: Option<&str>,
-    new_path: Option<&str>,
-    theme: &Theme,
-    old_opened: &mut bool,
-    old: &mut Option<SyntaxSession<'engine>>,
-    new_opened: &mut bool,
-    new: &mut Option<SyntaxSession<'engine>>,
-) {
-    match kind {
-        LineKind::Deletion => {
-            reset_skipped_session(builder, engine, old_path, theme, old_opened, old);
-        }
-        LineKind::Addition => {
-            reset_skipped_session(builder, engine, new_path, theme, new_opened, new);
-        }
-        LineKind::Context => {
-            reset_skipped_session(builder, engine, old_path, theme, old_opened, old);
-            reset_skipped_session(builder, engine, new_path, theme, new_opened, new);
-        }
-        _ => {}
-    }
+    theme: &'file Theme,
+    path: Option<&'file str>,
+    opened: bool,
+    session: Option<SyntaxSession<'engine>>,
 }
 
-fn reset_skipped_session<'engine>(
-    builder: &mut DecorationBuilder,
-    engine: &'engine SyntaxEngine,
-    path: Option<&str>,
-    theme: &Theme,
-    opened: &mut bool,
-    session: &mut Option<SyntaxSession<'engine>>,
-) {
-    if !*opened {
-        *session = open_session(builder, engine, path, None, theme);
-        *opened = true;
-    }
-    if let Some(active) = session.as_mut() {
-        active.reset_after_skipped_line();
-    }
-}
-
-fn open_and_advance_session<'engine>(
-    builder: &mut DecorationBuilder,
-    engine: &'engine SyntaxEngine,
-    path: Option<&str>,
-    line: &str,
-    theme: &Theme,
-    opened: &mut bool,
-    session: &mut Option<SyntaxSession<'engine>>,
-) -> BudgetedHighlightedLine {
-    if !*opened {
-        *session = open_session(builder, engine, path, Some(line), theme);
-        *opened = true;
-    }
-    advance_session(builder, session, line)
-}
-
-fn open_session<'engine>(
-    builder: &mut DecorationBuilder,
-    engine: &'engine SyntaxEngine,
-    path: Option<&str>,
-    first_line: Option<&str>,
-    theme: &Theme,
-) -> Option<SyntaxSession<'engine>> {
-    match engine.session_with_budget(path, first_line, theme.choice(), builder.ledger) {
-        Ok(session) => session,
-        Err(HighlightError::WorkspaceBudgetExceeded) => {
-            builder.syntax_omitted = true;
-            None
-        }
-        Err(error) => {
-            builder.record_syntax_error(&error);
-            None
+impl<'engine, 'file> HunkSide<'engine, 'file> {
+    fn new(engine: &'engine SyntaxEngine, theme: &'file Theme, path: Option<&'file str>) -> Self {
+        Self {
+            engine,
+            theme,
+            path,
+            opened: false,
+            session: None,
         }
     }
-}
 
-fn open_inferred_session<'engine>(
-    builder: &mut DecorationBuilder,
-    engine: &'engine SyntaxEngine,
-    path: Option<&str>,
-    lines: &[String],
-    theme: &Theme,
-) -> Option<SyntaxSession<'engine>> {
-    match engine.session_with_inferred_continuation(
-        path,
-        lines.first().map(String::as_str),
-        theme.choice(),
-        lines,
-        builder.ledger,
+    fn open(
+        &mut self,
+        builder: &mut DecorationBuilder,
+        first_line: Option<&str>,
+        prefix: &[String],
     ) {
-        Ok(session) => session,
-        Err(HighlightError::WorkspaceBudgetExceeded) => {
-            builder.syntax_omitted = true;
-            None
+        if self.opened {
+            return;
         }
-        Err(error) => {
-            builder.record_syntax_error(&error);
-            None
+        self.opened = true;
+        let session = if prefix.is_empty() {
+            self.engine.session_with_budget(
+                self.path,
+                first_line,
+                self.theme.choice(),
+                builder.ledger,
+            )
+        } else {
+            self.engine.session_with_inferred_continuation(
+                self.path,
+                first_line,
+                self.theme.choice(),
+                prefix,
+                builder.ledger,
+            )
+        };
+        match session {
+            Ok(session) => self.session = session,
+            Err(HighlightError::WorkspaceBudgetExceeded) => builder.syntax_omitted = true,
+            Err(error) => builder.record_syntax_error(&error),
         }
     }
-}
 
-fn advance_session(
-    builder: &mut DecorationBuilder,
-    session: &mut Option<SyntaxSession<'_>>,
-    line: &str,
-) -> BudgetedHighlightedLine {
-    let Some(active) = session.as_mut() else {
-        return BudgetedHighlightedLine::plain();
-    };
-    match active.highlight_line_with_budget(line, builder.ledger) {
-        Ok(Some(highlighted)) => highlighted,
-        Ok(None) => {
-            builder.syntax_omitted = true;
-            BudgetedHighlightedLine::plain()
+    fn reset(&mut self, builder: &mut DecorationBuilder) {
+        self.open(builder, None, &[]);
+        if let Some(session) = &mut self.session {
+            session.reset_after_skipped_line();
         }
-        Err(error) => {
-            builder.record_syntax_error(&error);
-            *session = None;
-            BudgetedHighlightedLine::plain()
+    }
+
+    fn advance(
+        &mut self,
+        builder: &mut DecorationBuilder,
+        line: &str,
+        cache: Option<&mut SyntaxCache<'engine>>,
+    ) -> BudgetedHighlightedLine {
+        self.open(builder, Some(line), &[]);
+        let Some(active) = &mut self.session else {
+            return BudgetedHighlightedLine::default();
+        };
+        match active.highlight_line_with_budget(line, builder.ledger, cache) {
+            Ok(Some(highlighted)) => highlighted,
+            Ok(None) => {
+                builder.syntax_omitted = true;
+                BudgetedHighlightedLine::default()
+            }
+            Err(error) => {
+                builder.record_syntax_error(&error);
+                self.session = None;
+                BudgetedHighlightedLine::default()
+            }
         }
     }
 }
@@ -1210,7 +1312,6 @@ fn decorate_intraline_hunk(
     readers: &mut DecorationReaders,
 ) -> Result<bool, DecorationComputeError> {
     let mut block: Option<IntralineBlockIds> = None;
-    let mut adding = false;
     for raw_id in hunk_line_range(document, hunk) {
         if cancelled() {
             return Ok(false);
@@ -1223,52 +1324,31 @@ fn decorate_intraline_hunk(
         if !is_source(metadata.kind) || metadata.hunk_id != Some(hunk.id) {
             continue;
         }
+        if metadata.kind != LineKind::Addition
+            && let Some(finished) = block.take_if(|block| block.added_at.is_some())
+            && !decorate_intraline_block(
+                builder, finished, document, whitespace, cancelled, readers,
+            )?
+        {
+            return Ok(false);
+        }
         match metadata.kind {
-            LineKind::Deletion => {
-                if adding {
-                    let Some(finished) = block.take() else {
-                        return Ok(false);
-                    };
-                    if !decorate_intraline_block(
-                        builder, finished, document, whitespace, cancelled, readers,
-                    )? {
-                        return Ok(false);
-                    }
-                }
-                adding = false;
-                block
-                    .get_or_insert_with(|| IntralineBlockIds::new(builder.ledger))
-                    .push_removed(metadata);
-            }
+            LineKind::Deletion => block
+                .get_or_insert_with(|| IntralineBlockIds::new(builder.ledger))
+                .push(metadata),
             LineKind::Addition => {
-                if let Some(active) = block.as_mut() {
-                    adding = true;
-                    active.push_added(metadata);
+                if let Some(active) = &mut block {
+                    active.push(metadata);
                 }
             }
-            LineKind::Context => {
-                if adding {
-                    let Some(finished) = block.take() else {
-                        return Ok(false);
-                    };
-                    if !decorate_intraline_block(
-                        builder, finished, document, whitespace, cancelled, readers,
-                    )? {
-                        return Ok(false);
-                    }
-                } else {
-                    block = None;
-                }
-                adding = false;
-            }
+            LineKind::Context => block = None,
             _ => {}
         }
     }
-    if adding
-        && let Some(finished) = block
-        && !decorate_intraline_block(builder, finished, document, whitespace, cancelled, readers)?
-    {
-        return Ok(false);
+    if let Some(finished) = block {
+        return decorate_intraline_block(
+            builder, finished, document, whitespace, cancelled, readers,
+        );
     }
     Ok(true)
 }
@@ -1279,8 +1359,8 @@ fn decorate_intraline_hunk(
 /// source metadataをblock終端まで読み飛ばす。Grapheme上限はtext decode後、owned copy前に別passで
 /// 検証する。
 struct IntralineBlockIds {
-    removed: Vec<LineId>,
-    added: Vec<LineId>,
+    lines: Vec<LineId>,
+    added_at: Option<usize>,
     _lease: Option<DerivedMemoryLease>,
     content_bytes: usize,
     rejected: bool,
@@ -1288,55 +1368,30 @@ struct IntralineBlockIds {
 
 impl IntralineBlockIds {
     fn new(ledger: &DerivedMemoryLedger) -> Self {
-        let bytes = MAX_CHANGED_LINES
-            .checked_mul(size_of::<LineId>())
-            // removed/addedの2 Vecとallocator growthの2倍を同時に覆う。
-            .and_then(|bytes| bytes.checked_mul(4));
-        let Some(bytes) = bytes else {
-            return Self::rejected();
-        };
-        let Ok(lease) = ledger.reserve(DerivedMemoryPool::DecorationWorkspace, bytes) else {
-            return Self::rejected();
-        };
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        if removed.try_reserve_exact(MAX_CHANGED_LINES).is_err()
-            || added.try_reserve_exact(MAX_CHANGED_LINES).is_err()
-        {
-            return Self::rejected();
-        }
+        // 削除の後に追加が続くため境界だけ記録する。倍増時に新旧のバッファが
+        // 同時に生きる分を含め、ID を読み始める前に block の最大量を確保する。
+        let bytes = 4 * MAX_CHANGED_LINES * size_of::<LineId>();
+        let lease = ledger
+            .reserve(DerivedMemoryPool::DecorationWorkspace, bytes)
+            .ok();
         Self {
-            removed,
-            added,
-            _lease: Some(lease),
+            lines: Vec::new(),
+            added_at: None,
             content_bytes: 0,
-            rejected: false,
+            rejected: lease.is_none(),
+            _lease: lease,
         }
     }
 
-    fn rejected() -> Self {
-        Self {
-            removed: Vec::new(),
-            added: Vec::new(),
-            _lease: None,
-            content_bytes: 0,
-            rejected: true,
+    fn push(&mut self, metadata: DocumentLineMetadata) {
+        // 上限を超えた後も、対応する追加の有無で省略 block 数が決まる。
+        if metadata.kind == LineKind::Addition {
+            self.added_at.get_or_insert(self.lines.len());
         }
-    }
-
-    fn push_removed(&mut self, metadata: DocumentLineMetadata) {
-        self.push(metadata, false);
-    }
-
-    fn push_added(&mut self, metadata: DocumentLineMetadata) {
-        self.push(metadata, true);
-    }
-
-    fn push(&mut self, metadata: DocumentLineMetadata, added: bool) {
         if self.rejected {
             return;
         }
-        if self.removed.len().saturating_add(self.added.len()) >= MAX_CHANGED_LINES {
+        if self.lines.len() >= MAX_CHANGED_LINES {
             self.reject();
             return;
         }
@@ -1356,22 +1411,17 @@ impl IntralineBlockIds {
             self.reject();
             return;
         };
-        if content_bytes > MAX_BLOCK_BYTES {
+        if content_bytes > MAX_BLOCK_BYTES || self.lines.try_reserve(1).is_err() {
             self.reject();
             return;
         }
         self.content_bytes = content_bytes;
-        if added {
-            self.added.push(metadata.id);
-        } else {
-            self.removed.push(metadata.id);
-        }
+        self.lines.push(metadata.id);
     }
 
     fn reject(&mut self) {
         self.rejected = true;
-        self.removed.clear();
-        self.added.clear();
+        self.lines.clear();
     }
 }
 
@@ -1383,6 +1433,10 @@ fn decorate_intraline_block(
     cancelled: &dyn Fn() -> bool,
     readers: &mut DecorationReaders,
 ) -> Result<bool, DecorationComputeError> {
+    let Some(added_at) = block.added_at else {
+        return Ok(true);
+    };
+    builder.has_change_pairs = true;
     if block.rejected {
         builder.intraline_skipped_blocks = builder.intraline_skipped_blocks.saturating_add(1);
         return Ok(true);
@@ -1391,21 +1445,21 @@ fn decorate_intraline_block(
     // このpassではbounded readerのborrowed viewだけを使う。Block全体のgrapheme capが確定する
     // 前に`OwnedDocumentLine`を作らず、raw payloadが巨大でも64 KiB stepごとにcancelへ戻る。
     let mut grapheme_total = 0_usize;
-    for line_id in block.removed.iter().chain(&block.added).copied() {
+    for &line_id in &block.lines {
         if cancelled() {
             return Ok(false);
         }
-        let metadata = readers
+        let prepared = readers
             .metadata
-            .read(document, line_id)?
+            .prepare(document, line_id)?
             .ok_or(DecorationComputeError::MissingLine { line_id })?;
+        let metadata = prepared.metadata();
         if !readers.reserve_text_read(metadata) {
             builder.intraline_skipped_blocks = builder.intraline_skipped_blocks.saturating_add(1);
             return Ok(true);
         }
-        let text = match readers.text.read(
-            document,
-            line_id,
+        let text = match readers.text.read_prepared(
+            &prepared,
             MAX_INTRALINE_LINE_DISPLAY_BYTES,
             cancelled,
         )? {
@@ -1417,12 +1471,7 @@ fn decorate_intraline_block(
             }
             BoundedTextRead::Cancelled => return Ok(false),
         };
-        let graphemes = text
-            .get(1..)
-            .unwrap_or_default()
-            .graphemes(true)
-            .take(MAX_LINE_GRAPHEMES + 1)
-            .count();
+        let graphemes = bounded_grapheme_count(text.get(1..).unwrap_or_default());
         if graphemes > MAX_LINE_GRAPHEMES {
             builder.intraline_skipped_blocks = builder.intraline_skipped_blocks.saturating_add(1);
             return Ok(true);
@@ -1434,7 +1483,7 @@ fn decorate_intraline_block(
         }
     }
 
-    let line_count = block.removed.len().saturating_add(block.added.len());
+    let line_count = block.lines.len();
     let owned_workspace_bytes = block
         .content_bytes
         .checked_add(line_count)
@@ -1461,7 +1510,8 @@ fn decorate_intraline_block(
         }
     };
 
-    let removed = match own_lines(readers, document, &block.removed, cancelled)? {
+    let (removed_ids, added_ids) = block.lines.split_at(added_at);
+    let removed = match own_lines(readers, document, removed_ids, cancelled)? {
         OwnedLinesRead::Available(lines) => lines,
         OwnedLinesRead::Oversized => {
             builder.intraline_skipped_blocks = builder.intraline_skipped_blocks.saturating_add(1);
@@ -1469,7 +1519,7 @@ fn decorate_intraline_block(
         }
         OwnedLinesRead::Cancelled => return Ok(false),
     };
-    let added = match own_lines(readers, document, &block.added, cancelled)? {
+    let added = match own_lines(readers, document, added_ids, cancelled)? {
         OwnedLinesRead::Available(lines) => lines,
         OwnedLinesRead::Oversized => {
             builder.intraline_skipped_blocks = builder.intraline_skipped_blocks.saturating_add(1);
@@ -1524,19 +1574,18 @@ fn own_lines(
         if cancelled() {
             return Ok(OwnedLinesRead::Cancelled);
         }
-        let metadata = readers
+        let prepared = readers
             .metadata
-            .read(document, *line_id)?
+            .prepare(document, *line_id)?
             .ok_or(DecorationComputeError::MissingLine { line_id: *line_id })?;
+        let metadata = prepared.metadata();
         if !readers.reserve_text_read(metadata) {
             return Ok(OwnedLinesRead::Oversized);
         }
-        match readers.text.read(
-            document,
-            *line_id,
-            MAX_INTRALINE_LINE_DISPLAY_BYTES,
-            cancelled,
-        )? {
+        match readers
+            .text
+            .read_prepared(&prepared, MAX_INTRALINE_LINE_DISPLAY_BYTES, cancelled)?
+        {
             BoundedTextRead::Available { metadata, text } => {
                 let Some(line) = own_bounded_line(metadata, text, cancelled)? else {
                     return Ok(OwnedLinesRead::Cancelled);
@@ -1614,10 +1663,14 @@ fn is_source(kind: LineKind) -> bool {
 }
 
 struct DecorationBuilder<'ledger> {
-    set: DecorationSet,
+    set: DecorationData,
+    previous: Option<PreviousDecorations>,
+    whitespace: WhitespaceChoice,
     lease: DerivedMemoryLease,
     ledger: &'ledger DerivedMemoryLedger,
     budget: usize,
+    truncated: bool,
+    has_change_pairs: bool,
     syntax_failed: bool,
     syntax_omitted: bool,
     intraline_skipped_blocks: usize,
@@ -1633,6 +1686,33 @@ struct PendingIntralineTransfer {
 }
 
 impl<'ledger> DecorationBuilder<'ledger> {
+    /// 先頭が file header などで priority hunk がない時も、最初の画面を全文解析待ちに
+    /// しない。未完の change block は分割せず、intraline は full の結果で反映する。
+    fn preview(&self) -> Option<BudgetedDecorationSet> {
+        if self.set.lines.is_empty() {
+            return None;
+        }
+        let bytes = self.lease.bytes();
+        let lease = self
+            .ledger
+            .reserve(DerivedMemoryPool::PriorityDecoration, bytes)
+            .ok()?;
+        Some(BudgetedDecorationSet {
+            set: DecorationSet {
+                data: Arc::new(DecorationData {
+                    revision: self.set.revision.clone(),
+                    lines: self.set.lines.clone(),
+                    ..DecorationData::default()
+                }),
+                whitespace: self.whitespace,
+                approximate_bytes: bytes,
+                truncated: false,
+            },
+            has_change_pairs: self.has_change_pairs,
+            lease,
+        })
+    }
+
     fn new(
         revision: DocumentRevision,
         whitespace: WhitespaceChoice,
@@ -1646,18 +1726,83 @@ impl<'ledger> DecorationBuilder<'ledger> {
         ));
         debug_assert!(budget <= pool.limit_bytes());
         Ok(Self {
-            set: DecorationSet {
+            set: DecorationData {
                 revision: Some(revision),
-                whitespace,
-                ..DecorationSet::default()
+                ..DecorationData::default()
             },
+            previous: None,
+            whitespace,
             lease: ledger.reserve(pool, 0)?,
             ledger,
             budget,
+            truncated: false,
+            has_change_pairs: false,
             syntax_failed: false,
             syntax_omitted: false,
             intraline_skipped_blocks: 0,
         })
+    }
+
+    fn copy_hunk_syntax(
+        &mut self,
+        data: &DecorationData,
+        context: &DecorationContext<'_>,
+        hunk: StoredHunk,
+    ) -> DecorationStep {
+        let lines = &data.lines;
+        let range = hunk_line_range(context.document, hunk);
+        let first = lines.partition_point(|entry| entry.line_id.get() < range.start);
+        let len = lines[first..].partition_point(|entry| entry.line_id.get() < range.end);
+        for batch in lines[first..first + len].chunks(256) {
+            if (context.cancelled)() {
+                return DecorationStep::Cancelled;
+            }
+            if !self.copy_syntax_batch(batch) {
+                return DecorationStep::Stop;
+            }
+        }
+        DecorationStep::Continue
+    }
+
+    fn copy_syntax_batch(&mut self, batch: &[DecorationEntry]) -> bool {
+        let mut entries = batch
+            .iter()
+            .filter(|entry| !entry.decoration.syntax.is_empty());
+        let (count, bytes) = entries.clone().fold((0, 0), |(count, bytes), entry| {
+            let spans = entry.decoration.syntax.capacity();
+            (count + 1, bytes + spans * size_of::<SyntaxSpan>())
+        });
+        if count == 0 {
+            return true;
+        }
+        // 通常は一括で確保する。上限の近くでは新規解析と同じ行で打ち切るため、
+        // 1 行ごとに entry の成長分と span の順に課金する。
+        if count > 1
+            && 2 * count * size_of::<DecorationEntry>() + bytes > self.budget - self.lease.bytes()
+        {
+            return entries.all(|entry| self.copy_syntax_batch(std::slice::from_ref(entry)));
+        }
+        if !self.ensure_additional_line_capacity(count)
+            || bytes > self.budget - self.lease.bytes()
+            || self.lease.reserve(bytes).is_err()
+        {
+            self.truncated = true;
+            return false;
+        }
+        debug_assert!(
+            self.set
+                .lines
+                .last()
+                .is_none_or(|last| last.line_id < batch[0].line_id)
+        );
+        self.set.lines.extend(entries.map(|entry| DecorationEntry {
+            line_id: entry.line_id,
+            decoration: LineDecoration {
+                syntax: entry.decoration.syntax.clone(),
+                intraline: Vec::new(),
+            },
+        }));
+        true
     }
 
     fn add_syntax(
@@ -1666,26 +1811,19 @@ impl<'ledger> DecorationBuilder<'ledger> {
         line_len: usize,
         highlighted: BudgetedHighlightedLine,
     ) -> bool {
-        let (highlighted, workspace) = highlighted.into_parts();
-        let HighlightedLine::Styled(spans) = highlighted else {
-            return true;
-        };
-        let Some(mut workspace) = workspace else {
-            self.set.truncated = true;
-            return false;
-        };
-        let mut spans = spans;
-        spans.retain_mut(|span| match shift_syntax_span(span.clone(), line_len) {
-            Some(shifted) => {
-                *span = shifted;
-                true
-            }
-            None => false,
-        });
-        spans.sort_unstable_by_key(|span| (span.byte_range.start, span.byte_range.end));
+        let (spans, workspace) = highlighted.into_parts();
         if spans.is_empty() {
             return true;
         }
+        debug_assert!(
+            spans
+                .last()
+                .is_none_or(|span| span.byte_range.end <= line_len)
+        );
+        let Some(mut workspace) = workspace else {
+            self.truncated = true;
+            return false;
+        };
         if !self.ensure_line_capacity(line_id) {
             return false;
         }
@@ -1700,7 +1838,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
                 .transfer(&mut workspace, &mut self.lease, output_bytes)
                 .is_err()
         {
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         }
         self.line_mut(line_id).syntax = spans;
@@ -1718,7 +1856,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
             return true;
         };
         let Some(workspace) = workspace else {
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         };
         let mut pending = PendingIntralineTransfer { pairs, workspace };
@@ -1728,15 +1866,15 @@ impl<'ledger> DecorationBuilder<'ledger> {
             let (Some(old_line), Some(new_line)) =
                 (removed.get(pair.old_index), added.get(pair.new_index))
             else {
-                self.set.truncated = true;
+                self.truncated = true;
                 return false;
             };
             shift_ranges_in_place(&mut pair.old_changed, old_line.text.len());
             shift_ranges_in_place(&mut pair.new_changed, new_line.text.len());
-            if !pair.old_changed.is_empty() && self.set.line(old_line.id).is_none() {
+            if !pair.old_changed.is_empty() && self.line_index(old_line.id).is_err() {
                 additional_entries = additional_entries.saturating_add(1);
             }
-            if !pair.new_changed.is_empty() && self.set.line(new_line.id).is_none() {
+            if !pair.new_changed.is_empty() && self.line_index(new_line.id).is_err() {
                 additional_entries = additional_entries.saturating_add(1);
             }
         }
@@ -1754,7 +1892,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
                 .transfer(&mut pending.workspace, &mut self.lease, output_bytes)
                 .is_err()
         {
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         }
         let PendingIntralineTransfer { pairs, workspace } = pending;
@@ -1774,12 +1912,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
     }
 
     fn ensure_line_capacity(&mut self, line_id: LineId) -> bool {
-        if self
-            .set
-            .lines
-            .binary_search_by_key(&line_id, |entry| entry.line_id)
-            .is_ok()
-        {
+        if self.line_index(line_id).is_ok() {
             return true;
         }
         self.ensure_additional_line_capacity(1)
@@ -1791,11 +1924,11 @@ impl<'ledger> DecorationBuilder<'ledger> {
         }
         let before = self.set.lines.capacity();
         let Some(requested) = additional.checked_mul(size_of::<DecorationEntry>()) else {
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         };
         let Some(conservative) = requested.checked_mul(2) else {
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         };
         let Some(allowance) = self.precharge_growth(conservative) else {
@@ -1803,7 +1936,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
         };
         if self.set.lines.try_reserve_exact(additional).is_err() {
             self.release_growth_allowance(allowance, 0);
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         }
         let actual = self
@@ -1832,7 +1965,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
             } else {
                 self.release_growth_allowance(allowance, retained);
             }
-            self.set.truncated = true;
+            self.truncated = true;
             return false;
         }
         self.release_growth_allowance(allowance, actual);
@@ -1846,7 +1979,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
     fn precharge_growth(&mut self, minimum: usize) -> Option<usize> {
         let remaining = self.budget.checked_sub(self.lease.bytes())?;
         if minimum > remaining || self.lease.reserve(remaining).is_err() {
-            self.set.truncated = true;
+            self.truncated = true;
             return None;
         }
         Some(remaining)
@@ -1854,18 +1987,22 @@ impl<'ledger> DecorationBuilder<'ledger> {
 
     fn release_growth_allowance(&mut self, allowance: usize, used: usize) {
         if used > allowance {
-            self.set.truncated = true;
+            self.truncated = true;
             return;
         }
         let _ = self.lease.release(allowance - used);
     }
 
+    fn line_index(&self, line_id: LineId) -> Result<usize, usize> {
+        let lines = &self.set.lines;
+        if lines.last().is_none_or(|last| last.line_id < line_id) {
+            return Err(lines.len());
+        }
+        lines.binary_search_by_key(&line_id, |entry| entry.line_id)
+    }
+
     fn line_mut(&mut self, line_id: LineId) -> &mut LineDecoration {
-        let index = match self
-            .set
-            .lines
-            .binary_search_by_key(&line_id, |entry| entry.line_id)
-        {
+        let index = match self.line_index(line_id) {
             Ok(index) => index,
             Err(index) => {
                 self.set.lines.insert(
@@ -1887,7 +2024,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
     }
 
     fn finish(mut self) -> BudgetedDecorationSet {
-        let has_warning = self.set.truncated
+        let has_warning = self.truncated
             || self.syntax_failed
             || self.syntax_omitted
             || self.intraline_skipped_blocks > 0;
@@ -1895,7 +2032,7 @@ impl<'ledger> DecorationBuilder<'ledger> {
             let mut warning = String::new();
             if warning.try_reserve_exact(1024).is_ok() {
                 let mut separator = "";
-                if self.set.truncated {
+                if self.truncated {
                     warning.push_str("decoration budget exceeded; later spans were omitted");
                     separator = "; ";
                 }
@@ -1930,20 +2067,26 @@ impl<'ledger> DecorationBuilder<'ledger> {
             }
         }
         if has_warning && self.set.warning.is_none() {
-            self.set.warning_fallback = Some(if self.set.truncated {
+            self.set.warning_fallback = Some(if self.truncated {
                 "decoration budget exceeded; later spans were omitted"
             } else {
                 "syntax or intraline decoration was skipped"
             });
         }
-        self.set.approximate_bytes = self.lease.bytes();
         BudgetedDecorationSet {
-            set: self.set,
+            set: DecorationSet {
+                data: Arc::new(self.set),
+                whitespace: self.whitespace,
+                truncated: self.truncated,
+                approximate_bytes: self.lease.bytes(),
+            },
+            has_change_pairs: self.has_change_pairs,
             lease: self.lease,
         }
     }
 }
 
+#[cfg(test)]
 fn shift_syntax_span(mut span: SyntaxSpan, line_len: usize) -> Option<SyntaxSpan> {
     span.byte_range = shift_range(span.byte_range, line_len)?;
     Some(span)
@@ -1985,7 +2128,7 @@ pub struct DecorationRequest {
 pub struct DecorationResponse {
     /// 対応requestから複写したcaller generation。
     pub generation: u64,
-    /// `false`はpriority hunkだけのpartial set、`true`はfull-document計算の完了を表す。
+    /// `false`はpriority hunk または初期表示範囲のpartial set、`true`はfull-document計算の完了を表す。
     pub complete: bool,
     /// Task panicまたはsnapshot read failureが`Err`。個別syntax/cap failureはsetのwarningへ格納する。
     pub result: Result<BudgetedDecorationSet, DecorationWorkerError>,
@@ -2006,6 +2149,8 @@ pub enum DecorationWorkerError {
 struct QueuedRequest {
     sequence: u64,
     request: DecorationRequest,
+    visible_end: Option<LineId>,
+    input_pending: bool,
 }
 
 /// Pending requestを1件、priority/full responseを合計2件に制限するlatest-wins worker。
@@ -2055,6 +2200,15 @@ impl DecorationWorker {
 
     /// Main threadをblockせず、未開始requestと未取得responseを新しいrequestで置き換える。
     pub fn submit_latest(&self, request: DecorationRequest) -> Result<(), DecorationRequest> {
+        self.submit_for_viewport(request, None, false)
+    }
+
+    pub(crate) fn submit_for_viewport(
+        &self,
+        request: DecorationRequest,
+        visible_end: Option<LineId>,
+        input_pending: bool,
+    ) -> Result<(), DecorationRequest> {
         let sequence = self
             .next_sequence
             .fetch_add(1, Ordering::Relaxed)
@@ -2064,7 +2218,12 @@ impl DecorationWorker {
         let _gate = lock_unpoisoned(&self.submission_gate);
         self.latest_sequence.store(sequence, Ordering::Release);
         while self.responses.try_recv().is_ok() {}
-        let mut queued = QueuedRequest { sequence, request };
+        let mut queued = QueuedRequest {
+            sequence,
+            request,
+            visible_end,
+            input_pending,
+        };
 
         loop {
             match self.requests.try_send(queued) {
@@ -2102,35 +2261,25 @@ fn decoration_worker_loop(
     submission_gate: &Mutex<()>,
     ledger: &DerivedMemoryLedger,
 ) {
-    // SyntaxSet/ThemeSetのloadはworker lifetimeで1回にする。Streaming snapshotやW toggleごとに
-    // grammar bundleを再構築すると、latest requestが古いsetup待ちになる。
-    let mut engine: Option<Result<SyntaxEngine, HighlightError>> = None;
+    let computer = DecorationComputer::new();
     while let Ok(queued) = requests.recv() {
         let generation = queued.request.generation;
-        if queued.request.theme.color_level() != ColorLevel::None && engine.is_none() {
-            match catch_unwind(SyntaxEngine::new) {
-                Ok(result) => engine = Some(result),
-                Err(_) => {
-                    let _gate = lock_unpoisoned(submission_gate);
-                    if latest_sequence.load(Ordering::Acquire) == queued.sequence {
-                        send_latest_response(
-                            &responses,
-                            &response_eviction,
-                            DecorationResponse {
-                                generation,
-                                complete: true,
-                                result: Err(DecorationWorkerError::WorkerPanicked),
-                            },
-                        );
-                    }
-                    continue;
-                }
+        let Ok(syntax) = catch_unwind(AssertUnwindSafe(|| {
+            computer.syntax(&queued.request.document, &queued.request.theme)
+        })) else {
+            let _gate = lock_unpoisoned(submission_gate);
+            if latest_sequence.load(Ordering::Acquire) == queued.sequence {
+                send_latest_response(
+                    &responses,
+                    &response_eviction,
+                    DecorationResponse {
+                        generation,
+                        complete: true,
+                        result: Err(DecorationWorkerError::WorkerPanicked),
+                    },
+                );
             }
-        }
-        let syntax = match (queued.request.theme.color_level(), engine.as_ref()) {
-            (ColorLevel::None, _) | (_, None) => SyntaxAvailability::Disabled,
-            (_, Some(Ok(engine))) => SyntaxAvailability::Ready(engine),
-            (_, Some(Err(error))) => SyntaxAvailability::Failed(error),
+            continue;
         };
         let cancelled = || latest_sequence.load(Ordering::Acquire) != queued.sequence;
         if let Some(priority_hunk) = queued.request.priority_hunk {
@@ -2142,16 +2291,16 @@ fn decoration_worker_loop(
                     syntax,
                     ledger,
                     cancelled: &cancelled,
+                    preview: None,
                 };
                 let scope = DecorationScope {
                     budget: DERIVED_PRIORITY_RESULT_BUDGET_BYTES,
                     pool: DerivedMemoryPool::PriorityDecoration,
                     priority_hunk: Some(priority_hunk),
-                    only_priority: true,
                     line_range: None,
                     structure_cursor: None,
                 };
-                DecorationSet::compute_internal(context, scope)
+                computer.compute_cached(context, scope)
             }));
             match partial {
                 Ok(Ok(Some(result))) if !result.is_empty() => {
@@ -2204,6 +2353,31 @@ fn decoration_worker_loop(
             }
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let publish = |result| {
+                let _gate = lock_unpoisoned(submission_gate);
+                if !cancelled() {
+                    send_latest_response(
+                        &responses,
+                        &response_eviction,
+                        DecorationResponse {
+                            generation,
+                            complete: false,
+                            result: Ok(result),
+                        },
+                    );
+                }
+            };
+            let preview = queued
+                .visible_end
+                .filter(|_| queued.request.priority_hunk.is_none())
+                .filter(|end| {
+                    end.get().saturating_add(1) < queued.request.document.line_count() as u64
+                })
+                .map(|through| ViewportPreview {
+                    through,
+                    input_pending: queued.input_pending,
+                    publish: &publish,
+                });
             let context = DecorationContext {
                 document: &queued.request.document,
                 theme: &queued.request.theme,
@@ -2211,6 +2385,7 @@ fn decoration_worker_loop(
                 syntax,
                 ledger,
                 cancelled: &cancelled,
+                preview,
             };
             let scope = DecorationScope {
                 budget: DERIVED_RESULT_BUDGET_BYTES,
@@ -2218,11 +2393,10 @@ fn decoration_worker_loop(
                 // Priority hunkは8 MiB partialで既に返している。Full builderはdocument順へ戻し、flat
                 // entry Vecをappend中心に構築して先頭側への反復insertを避ける。
                 priority_hunk: None,
-                only_priority: false,
                 line_range: None,
                 structure_cursor: None,
             };
-            DecorationSet::compute_internal(context, scope)
+            computer.compute_cached(context, scope)
         }))
         .map_err(|_| DecorationWorkerError::WorkerPanicked);
         let result = match outcome {
@@ -2247,11 +2421,11 @@ fn decoration_worker_loop(
     }
 }
 
-fn lock_unpoisoned(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
-        // Worker panicはresponseへ変換する。Gate自体に保護対象dataはないため、poison後も排他だけを
-        // 再利用すればlatest-wins契約を維持できる。
+        // Worker panic は response へ変換する。キャッシュは完成済みの結果だけを一括で
+        // 入れ替えるため、poison 後もそのまま参照できる。
         Err(poisoned) => poisoned.into_inner(),
     }
 }
@@ -2274,16 +2448,15 @@ fn send_latest_response(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::fmt::Write as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::cli::ThemeChoice;
     use crate::document::DocumentLineReader;
     use crate::document_store::CHUNKED_LINE_RAW_BYTES;
-    use crate::highlight::syntax_spans_equivalent;
+    use crate::highlight::{HighlightedLine, syntax_spans_equivalent};
     use crate::input::AppendStore;
     use crate::parser::{GitParser, parse_bytes as parse_snapshot};
     use crate::storage::{StorageConfig, StructuralStorage};
@@ -2418,13 +2591,22 @@ mod tests {
     ) -> BudgetedDecorationSet {
         // Test fixtureもpayload allocation前にleaseし、wrapperと同じdrop順を通す。
         let lease = ledger.reserve(pool, bytes).unwrap();
-        let mut set = DecorationSet::default();
-        set.lines.push(DecorationEntry {
+        let mut data = DecorationData::default();
+        data.lines.push(DecorationEntry {
             line_id: LineId::new(line_id),
             decoration: LineDecoration::default(),
         });
-        set.approximate_bytes = bytes;
-        BudgetedDecorationSet { set, lease }
+        let set = DecorationSet {
+            data: Arc::new(data),
+            whitespace: WhitespaceChoice::Ignore,
+            truncated: false,
+            approximate_bytes: bytes,
+        };
+        BudgetedDecorationSet {
+            set,
+            has_change_pairs: false,
+            lease,
+        }
     }
 
     #[test]
@@ -2459,14 +2641,14 @@ mod tests {
             panic!("expected new syntax");
         };
         assert_eq!(
-            decorations.line(deletion.id).unwrap().syntax,
+            decorations.line(deletion.id).unwrap().syntax_spans(),
             expected_old
                 .into_iter()
                 .filter_map(|span| shift_syntax_span(span, deletion.text.len()))
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            decorations.line(addition.id).unwrap().syntax,
+            decorations.line(addition.id).unwrap().syntax_spans(),
             expected_new
                 .into_iter()
                 .filter_map(|span| shift_syntax_span(span, addition.text.len()))
@@ -2494,7 +2676,7 @@ mod tests {
             panic!("expected markdown syntax");
         };
         assert_eq!(
-            decorations.line(context.id).unwrap().syntax,
+            decorations.line(context.id).unwrap().syntax_spans(),
             expected
                 .into_iter()
                 .filter_map(|span| shift_syntax_span(span, context.text.len()))
@@ -2526,7 +2708,7 @@ mod tests {
             panic!("expected old-side syntax");
         };
         assert_eq!(
-            decorations.line(context.id).unwrap().syntax,
+            decorations.line(context.id).unwrap().syntax_spans(),
             expected
                 .into_iter()
                 .filter_map(|span| shift_syntax_span(span, context.text.len()))
@@ -2558,7 +2740,7 @@ mod tests {
             panic!("expected reset syntax");
         };
         assert_eq!(
-            decorations.line(context.id).unwrap().syntax,
+            decorations.line(context.id).unwrap().syntax_spans(),
             expected
                 .into_iter()
                 .filter_map(|span| shift_syntax_span(span, context.text.len()))
@@ -2701,7 +2883,7 @@ mod tests {
             .collect::<Vec<_>>();
         let actual = decorations
             .line(added.id)
-            .map(|decoration| decoration.syntax.clone())
+            .map(|decoration| decoration.syntax_spans().to_vec())
             .unwrap_or_default();
         assert!(
             syntax_spans_equivalent(&actual, &expected),
@@ -2752,7 +2934,7 @@ mod tests {
             .collect::<Vec<_>>();
         let actual = decorations
             .line(added.id)
-            .map(|decoration| decoration.syntax.clone())
+            .map(|decoration| decoration.syntax_spans().to_vec())
             .unwrap_or_default();
         assert!(
             syntax_spans_equivalent(&actual, &expected),
@@ -2795,7 +2977,7 @@ mod tests {
             .collect::<Vec<_>>();
         let actual = decorations
             .line(added.id)
-            .map(|decoration| decoration.syntax.clone())
+            .map(|decoration| decoration.syntax_spans().to_vec())
             .unwrap_or_default();
         assert!(
             syntax_spans_equivalent(&actual, &expected),
@@ -2840,7 +3022,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let actual = decorations
                 .line(target.id)
-                .map(|decoration| decoration.syntax.clone())
+                .map(|decoration| decoration.syntax_spans().to_vec())
                 .unwrap_or_default();
             assert!(
                 syntax_spans_equivalent(&actual, &expected),
@@ -2890,7 +3072,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let actual = decorations
                 .line(target.id)
-                .map(|decoration| decoration.syntax.clone())
+                .map(|decoration| decoration.syntax_spans().to_vec())
                 .unwrap_or_default();
             assert!(
                 syntax_spans_equivalent(&actual, &expected),
@@ -2923,7 +3105,10 @@ mod tests {
             .filter_map(|span| shift_syntax_span(span, addition.text.len()))
             .collect::<Vec<_>>();
 
-        assert_eq!(decorations.line(addition.id).unwrap().syntax, expected);
+        assert_eq!(
+            decorations.line(addition.id).unwrap().syntax_spans(),
+            expected
+        );
     }
 
     #[test]
@@ -2958,10 +3143,9 @@ mod tests {
         let deletion = metadata_with_kind(&document, LineKind::Deletion);
         let engine = SyntaxEngine::new().unwrap();
         let theme = theme();
-        let checks = Cell::new(0_usize);
+        let checks = AtomicUsize::new(0_usize);
         let cancelled = || {
-            let current = checks.get();
-            checks.set(current + 1);
+            let current = checks.fetch_add(1, Ordering::Relaxed);
             current >= 5
         };
         let ledger = DerivedMemoryLedger::new();
@@ -2972,6 +3156,7 @@ mod tests {
             syntax: SyntaxAvailability::Ready(&engine),
             ledger: &ledger,
             cancelled: &cancelled,
+            preview: None,
         };
         let mut builder = DecorationBuilder::new(
             document.revision(),
@@ -2993,10 +3178,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(
-            !decorate_syntax_hunk(&mut builder, &engine, file, hunk, &context, &mut readers,)
-                .unwrap()
-        );
+        assert!(matches!(
+            decorate_syntax_hunk(&mut builder, &engine, file, hunk, &context, &mut readers)
+                .unwrap(),
+            DecorationStep::Cancelled
+        ));
         let raw_bytes_read = readers.text.large_line_stats().raw_bytes_read;
         assert!(raw_bytes_read > 0);
         assert!(raw_bytes_read <= (3 * CHUNKED_LINE_RAW_BYTES) as u64);
@@ -3032,7 +3218,7 @@ mod tests {
             panic!("expected new-side syntax");
         };
         assert_eq!(
-            decorations.line(context_line.id).unwrap().syntax,
+            decorations.line(context_line.id).unwrap().syntax_spans(),
             expected
                 .into_iter()
                 .filter_map(|span| shift_syntax_span(span, " let value = 1;".len()))
@@ -3184,6 +3370,466 @@ mod tests {
     }
 
     #[test]
+    fn reuse_requires_the_same_revision_scope_colors_and_pairing_mode() {
+        let input = b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-let a = 1;\n+let a  = 1;\n@@ -8 +8 @@\n-fn f() {}\n+fn g() {}\n";
+        let document = parse_bytes(input);
+        let computer = DecorationComputer::new();
+        let dark = theme();
+        let light = Theme::new(ThemeChoice::Light, ColorLevel::TrueColor);
+        let ignored = computer
+            .compute(&document, &dark, WhitespaceChoice::Ignore)
+            .unwrap();
+        let again = computer
+            .compute(&document, &dark, WhitespaceChoice::Ignore)
+            .unwrap();
+        assert!(Arc::ptr_eq(&again.data, &ignored.data));
+        let shown = computer
+            .compute(&document, &dark, WhitespaceChoice::Show)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&shown.data, &ignored.data));
+        assert_eq!(
+            shown,
+            DecorationSet::compute(&document, &dark, WhitespaceChoice::Show).unwrap()
+        );
+        let recolored = computer
+            .compute(&document, &light, WhitespaceChoice::Show)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&recolored.data, &shown.data));
+        let subset = computer
+            .compute_range(&document, &light, WhitespaceChoice::Show, 3..6)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&recolored.data, &subset.data));
+        let other = parse_bytes(input);
+        let replaced = computer
+            .compute_range(&other, &light, WhitespaceChoice::Show, 3..6)
+            .unwrap();
+        assert!(replaced.belongs_to(&other));
+        assert!(!Arc::ptr_eq(&subset.data, &replaced.data));
+        let weak = Arc::downgrade(&replaced.data);
+        drop(replaced);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn queued_input_releases_the_obsolete_scan_after_the_viewport() {
+        let raw = AppendStore::new();
+        let storage = StructuralStorage::new().unwrap();
+        let mut parser = GitParser::new(raw.clone(), &storage).unwrap();
+        let chunk = b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,3 @@\n+fn f() {\n+    f();\n";
+        let _ = parser.push(raw.append(chunk).unwrap(), chunk).unwrap();
+        let document = parser.snapshot().unwrap();
+        let first = document.line_id_at(4).unwrap();
+        let second = document.line_id_at(5).unwrap();
+        let computer = DecorationComputer::new();
+        let ledger = DerivedMemoryLedger::new();
+        let theme = theme();
+        let preview = std::cell::Cell::new(None);
+        let context = DecorationContext {
+            document: &document,
+            theme: &theme,
+            whitespace: WhitespaceChoice::Ignore,
+            syntax: computer.syntax(&document, &theme),
+            ledger: &ledger,
+            cancelled: &|| false,
+            preview: Some(ViewportPreview {
+                through: first,
+                input_pending: true,
+                publish: &|result| preview.set(Some(result)),
+            }),
+        };
+        let scope = DecorationScope {
+            budget: DERIVED_RESULT_BUDGET_BYTES,
+            pool: DerivedMemoryPool::NextDecoration,
+            priority_hunk: None,
+            line_range: None,
+            structure_cursor: None,
+        };
+        assert!(computer.compute_cached(context, scope).unwrap().is_none());
+        let shown = preview.take().unwrap();
+        assert!(shown.line(first).is_some());
+        assert!(shown.line(second).is_none());
+        assert_eq!(
+            ledger.snapshot().total_reserved_bytes(),
+            Some(shown.leased_bytes())
+        );
+        let full = computer
+            .compute(&document, &theme, WhitespaceChoice::Ignore)
+            .unwrap();
+        assert_eq!(full.line(first), shown.line(first));
+        assert!(full.line(second).is_some());
+        drop(shown);
+        assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
+    }
+
+    #[test]
+    fn viewport_prefix_reuses_full_scan_without_publishing_partial_pairs() {
+        let document = Arc::new(parse_bytes(
+            b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n /*\n-previous name\n+different name\n */\n",
+        ));
+        let ledger = Arc::new(DerivedMemoryLedger::new());
+        let worker = DecorationWorker::spawn(Arc::clone(&ledger)).unwrap();
+        let added = document.line_id_at(6).unwrap();
+        worker
+            .submit_for_viewport(
+                DecorationRequest {
+                    generation: 7,
+                    document: Arc::clone(&document),
+                    theme: theme(),
+                    whitespace: WhitespaceChoice::Show,
+                    priority_hunk: None,
+                },
+                Some(added),
+                false,
+            )
+            .unwrap();
+        let receive = |complete| {
+            let response = worker
+                .responses
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(response.generation, 7);
+            assert_eq!(response.complete, complete);
+            response.result.unwrap()
+        };
+        let preview = receive(false);
+        let full = receive(true);
+        assert_eq!(preview.pool(), DerivedMemoryPool::PriorityDecoration);
+        assert_eq!(full.pool(), DerivedMemoryPool::NextDecoration);
+        assert!(preview.line(document.line_id_at(7).unwrap()).is_none());
+        for id in 4..=6 {
+            let line = document.line_id_at(id).unwrap();
+            let displayed = preview.line(line).unwrap();
+            assert_eq!(
+                displayed.syntax_spans(),
+                full.line(line).unwrap().syntax_spans()
+            );
+            assert!(displayed.intraline_ranges().is_empty());
+        }
+        assert!(!full.line(added).unwrap().intraline_ranges().is_empty());
+        assert_eq!(
+            *full,
+            DecorationSet::compute(&document, &theme(), WhitespaceChoice::Show).unwrap()
+        );
+        drop((preview, full));
+        assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
+    }
+
+    #[test]
+    fn whitespace_preview_finishes_visible_pairs_before_replacing_previous_styles() {
+        let mut input = String::from(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-let item = 1;\n+let  item = 1;\n",
+        );
+        input.push_str(&many_rust_files(75));
+        let document = Arc::new(parse_bytes(input.as_bytes()));
+        let ledger = Arc::new(DerivedMemoryLedger::new());
+        let worker = DecorationWorker::spawn(Arc::clone(&ledger)).unwrap();
+        let mut applied = AppliedDecorationSet::empty(&ledger).unwrap();
+        let request = |generation, whitespace| DecorationRequest {
+            generation,
+            document: Arc::clone(&document),
+            theme: theme(),
+            whitespace,
+            priority_hunk: None,
+        };
+        let receive = |generation, complete| {
+            let response = worker
+                .responses
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(
+                (response.generation, response.complete),
+                (generation, complete)
+            );
+            response.result.unwrap()
+        };
+        let added = document.line_id_at(5).unwrap();
+        let later = document.line_id_at(11).unwrap();
+        worker
+            .submit_latest(request(1, WhitespaceChoice::Ignore))
+            .unwrap();
+        applied.replace(receive(1, true), &ledger).unwrap();
+        let before = applied.line(added).unwrap();
+        let syntax = before.syntax_spans().to_vec();
+        assert!(!syntax.is_empty());
+        assert!(before.intraline_ranges().is_empty());
+
+        worker
+            .submit_for_viewport(request(2, WhitespaceChoice::Show), Some(added), false)
+            .unwrap();
+        applied.replace(receive(2, false), &ledger).unwrap();
+        let preview = applied.line(added).unwrap();
+        assert_eq!(preview.syntax_spans(), syntax);
+        assert!(!preview.intraline_ranges().is_empty());
+        assert!(applied.line(later).is_none());
+        let full = receive(2, true);
+        assert_eq!(full.line(added), Some(preview));
+        assert!(full.line(later).is_some());
+        assert_eq!(
+            *full,
+            DecorationSet::compute(&document, &theme(), WhitespaceChoice::Show).unwrap()
+        );
+        drop((full, applied));
+        assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
+    }
+
+    #[test]
+    fn complete_priority_hunk_can_supply_full_result_with_independent_leases() {
+        let document = parse_bytes(b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,4 @@\n+fn f() {\n+\n+    let value = 1;\n+}\n");
+        let ledger = Arc::new(DerivedMemoryLedger::new());
+        let worker = DecorationWorker::spawn(Arc::clone(&ledger)).unwrap();
+        worker
+            .submit_latest(DecorationRequest {
+                generation: 1,
+                document: Arc::new(document.clone()),
+                theme: theme(),
+                whitespace: WhitespaceChoice::Ignore,
+                priority_hunk: Some(HunkId::new(0)),
+            })
+            .unwrap();
+        let partial = worker
+            .responses
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .result
+            .unwrap();
+        let full = worker
+            .responses
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(partial.pool(), DerivedMemoryPool::PriorityDecoration);
+        assert_eq!(full.pool(), DerivedMemoryPool::NextDecoration);
+        assert!(Arc::ptr_eq(&partial.data, &full.data));
+        assert!(full.line(document.line_id_at(7).unwrap()).is_some());
+        assert!(!full.is_truncated());
+        assert_eq!(full.leased_bytes(), partial.leased_bytes());
+        drop(partial);
+        assert_eq!(
+            ledger.snapshot().total_reserved_bytes(),
+            Some(full.leased_bytes())
+        );
+        drop(full);
+        assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
+    }
+
+    #[test]
+    fn one_sided_changes_share_styles_across_whitespace_but_not_budget_truncation() {
+        let document = parse_bytes(b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,2 @@\n+fn f() {}\n+fn g() {}\n");
+        let computer = DecorationComputer::new();
+        let ignored = computer
+            .compute(&document, &theme(), WhitespaceChoice::Ignore)
+            .unwrap();
+        let shown = computer
+            .compute(&document, &theme(), WhitespaceChoice::Show)
+            .unwrap();
+        assert_eq!(shown.whitespace(), WhitespaceChoice::Show);
+        assert!(Arc::ptr_eq(&ignored.data, &shown.data));
+        let small = computer
+            .compute_scoped(&document, &theme(), WhitespaceChoice::Show, 1, None)
+            .unwrap();
+        assert!(small.is_truncated());
+        assert!(!Arc::ptr_eq(&small.data, &shown.data));
+        let full = computer
+            .compute(&document, &theme(), WhitespaceChoice::Show)
+            .unwrap();
+        assert_eq!(full, shown);
+    }
+
+    #[test]
+    fn partitioned_runs_respect_multiline_state_at_every_boundary() {
+        for (marker, range, multiline) in [
+            ('+', "-0,0 +1,900", false),
+            ('-', "-1,900 +0,0", true),
+            (' ', "-1,900 +1,900", true),
+        ] {
+            let mut input =
+                format!("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ {range} @@\n");
+            for i in 0..900 {
+                match (multiline, i) {
+                    (true, 100) => writeln!(input, "{marker}let raw = r###\"").unwrap(),
+                    (true, 800) => writeln!(input, "{marker}\"###;").unwrap(),
+                    _ => {
+                        writeln!(input, "{marker}let value_{i} = array[{i}].to_string();").unwrap()
+                    }
+                }
+            }
+            let document = parse_bytes(input.as_bytes());
+            let mode = WhitespaceChoice::Ignore;
+            let actual = DecorationSet::compute(&document, &theme(), mode).unwrap();
+            let serial = DecorationSet::compute_with_budget(
+                &document,
+                &theme(),
+                mode,
+                DERIVED_RESULT_BUDGET_BYTES - 1,
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual.data.lines.len(), 900);
+            assert_eq!(actual, serial);
+        }
+    }
+
+    #[test]
+    fn context_partition_requires_converged_sides_and_a_uniform_tail() {
+        for first_change in ["-/*\n+let x = 1;\n", "-let x = 1;\n+let x = 2;\n"] {
+            let mut input = format!(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,802 +1,802 @@\n{first_change}"
+            );
+            for i in 0..700 {
+                writeln!(input, " let v_{i} = {i};").unwrap();
+            }
+            input.push_str("-    old();\n+    new();\n");
+            input.push_str(&" call();\n".repeat(100));
+            let document = parse_bytes(input.as_bytes());
+            let mode = WhitespaceChoice::Show;
+            let actual = DecorationSet::compute(&document, &theme(), mode).unwrap();
+            let serial = DecorationSet::compute_with_budget(
+                &document,
+                &theme(),
+                mode,
+                DERIVED_RESULT_BUDGET_BYTES - 1,
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual.data.lines.len(), 804);
+            assert_eq!(actual, serial);
+        }
+    }
+
+    #[test]
+    fn partition_candidates_inside_comments_do_not_reset_the_grammar() {
+        for commented in [false, true] {
+            let mut input = String::from(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,960 @@\n",
+            );
+            for i in 0..320 {
+                let content = match (commented, i) {
+                    (true, 32) => "/*",
+                    (true, 290) => "*/",
+                    _ => "let x = 1;",
+                };
+                writeln!(input, "+fn item_{i}() {{\n+    {content}\n+}}").unwrap();
+            }
+            let document = parse_bytes(input.as_bytes());
+            let mode = WhitespaceChoice::Ignore;
+            let actual = DecorationSet::compute(&document, &theme(), mode).unwrap();
+            let serial = DecorationSet::compute_with_budget(
+                &document,
+                &theme(),
+                mode,
+                DERIVED_RESULT_BUDGET_BYTES - 1,
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual.data.lines.len(), 960);
+            assert_eq!(actual, serial);
+        }
+    }
+
+    #[test]
+    fn parallel_hunks_match_serial_order_including_whitespace_and_late_omissions() {
+        let mut input = String::from("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n");
+        for i in 0..18 {
+            let offset = 100 * i + 1;
+            writeln!(input, "@@ -{offset},51 +{offset},51 @@").unwrap();
+            writeln!(input, "-let x = {i};\n+\tlet  x = {};", i + 1).unwrap();
+            for _ in 0..10 {
+                input.push_str(" /*\n let x = 1;\n */\n let x = 1;\n call(x);\n");
+            }
+        }
+        input.push_str(&many_rust_files(8));
+        let document = parse_bytes(input.as_bytes());
+        let scope = 20..601;
+        let ranged = DecorationSet::compute_range(
+            &document,
+            &theme(),
+            WhitespaceChoice::Ignore,
+            scope.clone(),
+        )
+        .unwrap();
+        let serial = DecorationSet::compute_with_budget(
+            &document,
+            &theme(),
+            WhitespaceChoice::Ignore,
+            DERIVED_RESULT_BUDGET_BYTES - 1,
+            Some(scope),
+        )
+        .unwrap();
+        assert_eq!(ranged, serial);
+        assert!(ranged.line(document.line_id_at(900).unwrap()).is_some());
+        assert!(
+            ranged
+                .line(document.line_id_at(document.line_count() - 1).unwrap())
+                .is_none()
+        );
+        for oversized in [false, true] {
+            if oversized {
+                input.push_str(
+                    "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1,1 @@\n+",
+                );
+                input.extend(std::iter::repeat_n('x', MAX_SYNTAX_LINE_BYTES + 1));
+                input.push('\n');
+            }
+            let document = parse_bytes(input.as_bytes());
+            let computer = DecorationComputer::new();
+            let mut held = None;
+            for mode in [WhitespaceChoice::Ignore, WhitespaceChoice::Show] {
+                let actual = computer.compute(&document, &theme(), mode).unwrap();
+                let serial = DecorationSet::compute_with_budget(
+                    &document,
+                    &theme(),
+                    mode,
+                    DERIVED_RESULT_BUDGET_BYTES - 1,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(actual.warning().is_some(), oversized);
+                assert_eq!(actual, serial);
+                assert!(
+                    actual
+                        .data
+                        .lines
+                        .windows(2)
+                        .all(|w| w[0].line_id < w[1].line_id)
+                );
+                drop(held.replace(actual));
+            }
+        }
+    }
+
+    #[test]
+    fn reused_syntax_preserves_pairing_and_the_fresh_budget_boundary() {
+        let document = parse_bytes(
+            b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,4 +1,4 @@\n fn f() {\n-    let x = 1;\n+\tlet  x = 1;\n     call(x);\n }\n",
+        );
+        let shown = DecorationSet::compute(&document, &theme(), WhitespaceChoice::Show).unwrap();
+        let added = document.line_id_at(6).unwrap();
+        assert!(!shown.line(added).unwrap().intraline_ranges().is_empty());
+        let size = shown.approximate_bytes();
+        for budget in [1, size / 2, size - 1, size, size * 2] {
+            let computer = DecorationComputer::new();
+            let ignored = computer
+                .compute(&document, &theme(), WhitespaceChoice::Ignore)
+                .unwrap();
+            assert!(ignored.line(added).unwrap().intraline_ranges().is_empty());
+            let reused = computer
+                .compute_scoped(&document, &theme(), WhitespaceChoice::Show, budget, None)
+                .unwrap();
+            let fresh = DecorationSet::compute_with_budget(
+                &document,
+                &theme(),
+                WhitespaceChoice::Show,
+                budget,
+                None,
+            )
+            .unwrap();
+            assert_eq!(reused, fresh, "budget={budget}");
+            assert!(!Arc::ptr_eq(&ignored.data, &reused.data));
+        }
+    }
+
+    #[test]
     fn range_computer_loads_syntax_bundle_once_and_skips_plain_segments() {
         let computer = DecorationComputer::new();
         let plain = parse_bytes(b"metadata only\n");
@@ -3195,7 +3841,7 @@ mod tests {
                 0..plain.line_count(),
             )
             .unwrap();
-        assert!(computer.engine.get().is_none());
+        assert!(computer.ascii.get().is_none() && computer.unicode.get().is_none());
 
         let rich = parse_bytes(
             b"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n",
@@ -3210,7 +3856,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(computer.engine.get().is_some());
+        assert!(computer.ascii.get().is_some());
     }
 
     #[test]
@@ -3270,12 +3916,11 @@ mod tests {
         let ledger = DerivedMemoryLedger::new();
         let mut block = IntralineBlockIds::new(&ledger);
         for id in 0..=MAX_CHANGED_LINES {
-            block.push_removed(block_metadata(id, LineKind::Deletion, 2));
+            block.push(block_metadata(id, LineKind::Deletion, 2));
         }
 
         assert!(block.rejected);
-        assert!(block.removed.is_empty());
-        assert!(block.added.is_empty());
+        assert!(block.lines.is_empty());
     }
 
     #[test]
@@ -3283,11 +3928,10 @@ mod tests {
         let ledger = DerivedMemoryLedger::new();
         let mut block = IntralineBlockIds::new(&ledger);
         let display_len = u32::try_from(MAX_BLOCK_BYTES + 2).unwrap();
-        block.push_added(block_metadata(0, LineKind::Addition, display_len));
+        block.push(block_metadata(0, LineKind::Addition, display_len));
 
         assert!(block.rejected);
-        assert!(block.removed.is_empty());
-        assert!(block.added.is_empty());
+        assert!(block.lines.is_empty());
     }
 
     #[test]
@@ -3384,10 +4028,9 @@ mod tests {
             input.push_str(&format!(" line {index}\n"));
         }
         let document = parse_bytes(input.as_bytes());
-        let checks = Cell::new(0_usize);
+        let checks = AtomicUsize::new(0_usize);
         let cancelled = || {
-            let current = checks.get();
-            checks.set(current + 1);
+            let current = checks.fetch_add(1, Ordering::Relaxed);
             current >= 8
         };
         let theme = Theme::new(ThemeChoice::Dark, ColorLevel::None);
@@ -3399,18 +4042,18 @@ mod tests {
             syntax: SyntaxAvailability::Disabled,
             ledger: &ledger,
             cancelled: &cancelled,
+            preview: None,
         };
         let scope = DecorationScope {
             budget: DERIVED_RESULT_BUDGET_BYTES,
             pool: DerivedMemoryPool::NextDecoration,
             priority_hunk: None,
-            only_priority: false,
             line_range: None,
             structure_cursor: None,
         };
-        let result = DecorationSet::compute_internal(context, scope);
+        let result = DecorationSet::compute_internal(context, scope, None);
         assert!(result.unwrap().is_none());
-        assert!(checks.get() < 50);
+        assert!(checks.load(Ordering::Relaxed) < 50);
         assert_eq!(ledger.snapshot().total_reserved_bytes(), Some(0));
     }
 
@@ -3732,6 +4375,7 @@ mod tests {
             syntax: SyntaxAvailability::Ready(&engine),
             ledger: &ledger,
             cancelled: &cancelled,
+            preview: None,
         };
         let mut builder = DecorationBuilder::new(
             document.revision(),
@@ -3751,10 +4395,11 @@ mod tests {
             .read_hunk_in_file(document.structure(), HunkId::new(0), file.metadata())
             .unwrap()
             .unwrap();
-        assert!(
-            decorate_syntax_hunk(&mut builder, &engine, file, hunk, &context, &mut readers,)
-                .unwrap()
-        );
+        assert!(matches!(
+            decorate_syntax_hunk(&mut builder, &engine, file, hunk, &context, &mut readers)
+                .unwrap(),
+            DecorationStep::Continue
+        ));
 
         let addition = metadata_with_kind(&document, LineKind::Addition);
         let result = builder.finish();
@@ -3787,6 +4432,7 @@ mod tests {
         assert!(
             result
                 .set
+                .data
                 .lines
                 .windows(2)
                 .all(|entries| entries[0].line_id < entries[1].line_id)

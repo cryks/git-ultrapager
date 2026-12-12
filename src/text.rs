@@ -69,6 +69,20 @@ pub fn wrap_hard(input: &str, available_width: usize) -> Vec<WrappedSegment> {
         };
     }
 
+    // ASCIIで複数byteが1 graphemeになるのはCRLFだけ。その他は1 byteが1 cellを占める。
+    if input.is_ascii() && !input.as_bytes().contains(&b'\r') {
+        return (0..input.len())
+            .step_by(available_width)
+            .map(|start| {
+                let width = available_width.min(input.len() - start);
+                WrappedSegment {
+                    byte_range: start..start + width,
+                    width,
+                }
+            })
+            .collect();
+    }
+
     let mut segments = Vec::new();
     let mut start = 0;
     let mut end = 0;

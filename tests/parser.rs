@@ -367,6 +367,30 @@ fn parser_rejects_chunk_bytes_that_differ_from_the_raw_store() {
 }
 
 #[test]
+fn mixed_chunks_preserve_source_markers_and_raw_line_boundaries() {
+    let input = b"diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -9,3 +3,3 @@\r\n\
+                  --- source\n+++ source\n \x1b[31m\xe7\x95\x8c\x1b[0m\r\n\
+                  -old\x1b]hidden\nline\x07end\n+new\xff";
+    let reference = parse_bytes(input);
+    let expected = decoded_lines(&reference);
+    assert_eq!(expected[4].old_line_number, Some(9));
+    assert_eq!(expected[5].new_line_number, Some(3));
+    assert_eq!(expected.last().unwrap().new_line_number, Some(5));
+
+    for width in 1..=input.len() {
+        let (raw, mut parser) = streaming_parser();
+        for chunk in input.chunks(width) {
+            push_stored(&raw, &mut parser, chunk).unwrap();
+        }
+        raw.seal().unwrap();
+        let actual = materialize(parser.into_document().unwrap());
+        assert_eq!(actual.files(), reference.files());
+        assert_eq!(actual.hunks(), reference.hunks());
+        assert_eq!(decoded_lines(&actual), expected, "chunk size {width}");
+    }
+}
+
+#[test]
 fn ansi_sequence_is_removed_across_chunk_boundaries() {
     let chunks: [&[u8]; 8] = [
         b"plain\x1b[3",

@@ -14,11 +14,12 @@ Rust 1.96以上を対象にし、CIでは current stableも検証する。
 
 ## 2. 起動と出力経路
 
-stdin reader は background thread で読み込みと incremental parse を続け、main thread は terminal event、state update、描画を担当する。
+stdin reader は background thread で入力を読み込んで保存し、main thread は受け取った順に入力を解析する。
+interactive UI では入力が途切れなくても、4 ms を目安に chunk 境界で解析を中断し、キー入力、色付けの結果、描画を処理する。
 最初の byte を受け取った後、次のいずれかで paging mode を決める。
 
 - EOF までの rendered row が terminal 高さより1行以上少なければ直接表示する。
-- 本文がその高さを超えたら interactive UI を開く。
+- 表示行数が terminal の高さに達したら interactive UI を開く。
 - 100 ms以内にどちらにも達しなければ interactive UI を開く。
 - 0 byte のままなら EOF まで待ち、mode 指定にかかわらず何も出さず status 0 で終了する。
 
@@ -214,6 +215,8 @@ path の拡張子と既知 file name から syntax を選ぶ。
 該当する source 行がなければ推測しない。
 `two-face` が curated した TextMate grammar set と、`syntect` の Oniguruma backend を使う。
 `.jsx` は JSX expression を解釈できる TypeScriptReact grammar へ割り当てる。
+入力 snapshot 全体が ASCII の場合は、全言語の判定情報と一部の文法だけを持つ軽量版を先に読む。
+文字クラスを簡略化する場合は build 時に ASCII 全文字で一致を照合する。対象外の言語や非 ASCII 入力は完全版を使う。
 
 削除側と追加側は別の parse state を持ち、hunk 内で継続し、hunk 境界で reset する。
 両 state が diverge した context 行は new side の style、deleted file では old side を使う。
@@ -227,8 +230,18 @@ Hunk 冒頭では同一 file・各 side の visible source を32行・64 KiBま�
 closer がなくても、2行以上の全行が `* ` または `*` で始まり、grammar の block-comment 候補が通常 state と合流せず、候補間の style が一致する場合はコメント継続として扱う。
 それ以外で合流を観測できない multiline context は通常 state のまま表示する。
 
+先読み時の操作列は、行の内容と直前の parse state が一致する場合だけ本計算で再利用する。
+同じ hunk の old/new 側で直近の遷移を共有する場合は、文法・配色・入力・parse state・highlight state がすべて一致することを条件とする。
+本文を読む規則がないことを build 時に検証した Plain Text に限り、入力は byte 長で比較する。
+同じテキストでも、複数行の文字列やコメントの内側と外側では別の遷移になる。
+
 syntax 計算は decoration worker で行い、未計算部分を plain diff style で先に表示する。
-現在の hunk を8 MiBの priority result として先に返し、その後 document 先頭から64 MiBの full result を計算する。
+現在の hunk を優先し、画面先頭が header などで hunk がなければ document 先頭から表示範囲までの構文色を先に返す。
+次の入力がすでに届いている場合は、表示範囲の構文色を返した時点で古い snapshot の計算を打ち切る。先行結果は全文の計算結果として再利用しない。
+先行結果は8 MiB、document 全体の結果は64 MiBに収める。画面下端で途切れた change block の行内差分は対応付けが完了するまで表示しない。
+独立な hunk は並列に計算する。大きな最終 hunk の末尾で同じ種類の行が続く場合は、すべての分割境界で直前の終了状態と次の開始状態が一致することを確認する。
+context 行の分割には、開始時点で old/new 両側の文法と状態が一致していることも必要とする。
+分割した結果に警告や省略がある場合や、状態が一致しない場合は、未確定の範囲を通常の順序で計算し直す。
 ANSI 除去と escape を終えた source text が1 MiBを超える line、または workspace へ収まらない line は syntax を省略する。
 Result pool の残量がなくなった場合は、1 line だけを省略して続行せず、後続の decoration span を打ち切る。
 巨大 line の viewport は必要な範囲だけ lazy decode と wrap を行う。
@@ -237,15 +250,17 @@ Result pool の残量がなくなった場合は、1 line だけを省略して�
 
 連続する削除・追加 block は、正規化後に同じ行を patience-style anchor として揃え、その間の unmatched old/new 行を順番に pair する。
 move detection や離れた行の fuzzy pairing は行わない。
-paired line は Unicode grapheme 単位で diff を取り、syntax token 境界へ span を広げない。
+paired line の差分は whitespace mode の比較単位に従い、syntax token 境界へ span を広げない。
 
 default の `ignore` mode では leading/trailing ASCII space/tab を無視し、途中の連続 space/tab を1区切りへ正規化する。
+正規化後は ASCII 識別子、ひらがな・カタカナ・漢字それぞれの連続部分を語単位で、残りを grapheme 単位で比較する。
 `foo bar` と `foobar` は別とし、他の Unicode whitespace は通常文字として比較する。
 Git が出した `-`/`+` 行自体は隠さず、pairing と強調だけに適用する。
 差分行そのものを除外したい場合は Git 側の `-w` を使う。
 
-`W` または `--whitespace show` は whitespace を比較対象にする。
+`W` で切り替えた `show` mode または `--whitespace show` は whitespace も含めて grapheme 単位で比較する。
 変更 span の space を `·`、tab を `→` と残り cell の `·` で可視化し、unchanged whitespace と context 行は通常表示にする。
+同じ snapshot・範囲・配色で警告も省略もない結果が残っていれば、`W` で構文解析をやり直さず、対応付けと行内差分だけを再計算する。
 
 計算は background worker で行い、完了前は通常の `-`/`+` style、完了後に viewport を再描画する。
 次のいずれかを超える block は intraline を block 単位で省略する。
@@ -275,6 +290,7 @@ Git の `--color-moved`、`--color-moved-ws`、`--ws-error-highlight`、`color.d
 ## 13. Buffer と memory budget
 
 raw input は最初の64 MiBまで memory に置き、超過時は permission `0600` で作成直後に unlink した temporary file へ spill する。
+spill 後に隣接行を順に読む場合は、同じ raw store の snapshot 上限内で最大64 KiBを先読みし、必要な行だけを decode する。
 終了時は descriptor を閉じる。
 tempfile 作成または書き込みに失敗した場合は unbounded memory へ切り替えず、terminal を復元して OS error を stderr へ出し status 1とする。
 
@@ -287,11 +303,12 @@ pool 間で未使用分は融通しない。
 - viewport layout 24 MiB：eager layout LRU 12 MiB、巨大行 navigator と current/prepared streaming frame 8 MiB、layout transaction と row/index bookkeeping 用4 MiB
 - renderer へ適用中の decoration result 64 MiB
 - background で作る次の full decoration result 64 MiB
-- current hunk を先に返す priority decoration result 8 MiB
+- current hunk または画面先頭からの表示範囲を先に返す priority decoration result 8 MiB
 - decode、syntax、intraline が計算中だけ使う workspace 96 MiB
 
 Applied result は旧 payload を解放してから、同じ ledger transition 内で置き換える。
 Next/Priority result は bounded latest-wins channel が所有し、stale、cancel、panic では lease を返す。
+並列計算は親が確保した workspace と result の空き容量を分割する。共有した構文色も行ごとに元の容量を計上し、再利用の有無で打ち切り位置を変えない。
 Viewport の eager layout だけを LRU eviction し、decoration result は whole-result 単位で破棄して再計算する。
 Bundled syntax grammar と theme の immutable program asset は入力由来ではないため、この256 MiBには含めない。
 
@@ -324,12 +341,12 @@ dependency 内部の unsafe は対象外とする。
 interactive core は `Event → update(AppState) → Effect` の一方向 state machine とする。
 Renderer は AppState、theme、適用中 decoration、draw 前に preload した bounded `FrameLines` だけを読み、I/O や worker を直接呼ばない。
 
-- main thread：controlling TTY の event、state update、Ratatui 描画
-- reader thread：stdin read、sanitization、spool、incremental parse
+- main thread：sanitization、incremental parse、controlling TTY の event、state update、Ratatui 描画
+- reader thread：stdin read、spool
 - search worker：latest request を scan し、capacity 1の request/response channel で stale result を捨てる
 - file-filter worker：latest query と selection rank を scan し、capacity 1の request/response channel で stale result を捨てる
-- decoration worker：syntax と intraline を直列計算し、capacity 1の request と priority/full 用 capacity 2の response channel を使う
-- channel：parse event、search result、file-filter result、decoration result
+- decoration worker：独立に計算できる範囲を分け、syntax と intraline の結果を入力順にまとめる。capacity 1の request と priority/full 用 capacity 2の response channel を使う
+- channel：reader event、search result、file-filter result、decoration result
 - generation ID：古い非同期 result の破棄
 
 terminal UI は `ratatui` と `crossterm`、CLI は `clap` derive を使う。

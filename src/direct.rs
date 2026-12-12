@@ -5,6 +5,7 @@
 //! [`layout_line`]または巨大行のstreaming layoutを使う。syntax/search/intraline styleはbyte span
 //! layerとして後から合成するため、ここでは構造roleとstable IDだけを保持する。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -242,37 +243,39 @@ impl VisualRow {
     /// Regex、syntax、intralineのspanはこの関数を通し、tab展開後のbyte offsetを推測しない。
     #[must_use]
     pub fn rendered_ranges_for_logical(&self, logical: Range<usize>) -> Vec<Range<usize>> {
-        if logical.start > logical.end {
-            return Vec::new();
-        }
+        self.mapped_ranges(logical).collect()
+    }
 
-        let mut ranges = Vec::<Range<usize>>::new();
-        for mapping in &self.span_map {
-            if logical.start >= mapping.logical.end || logical.end <= mapping.logical.start {
-                continue;
+    pub(crate) fn mapped_ranges(
+        &self,
+        logical: Range<usize>,
+    ) -> impl Iterator<Item = Range<usize>> {
+        let first = self
+            .span_map
+            .partition_point(|mapping| mapping.logical.end <= logical.start);
+        let mut ranges = self.span_map[first..]
+            .iter()
+            .take_while(move |mapping| {
+                logical.start <= logical.end && mapping.logical.start < logical.end
+            })
+            .map(move |mapping| {
+                if mapping.logical.len() == mapping.rendered.len() {
+                    let start = logical.start.max(mapping.logical.start) - mapping.logical.start;
+                    let end = logical.end.min(mapping.logical.end) - mapping.logical.start;
+                    mapping.rendered.start + start..mapping.rendered.start + end
+                } else {
+                    // tab は分割された行ごとに展開 cell 全体を強調する。
+                    mapping.rendered.clone()
+                }
+            })
+            .peekable();
+        std::iter::from_fn(move || {
+            let mut merged = ranges.next()?;
+            while let Some(next) = ranges.next_if(|next| next.start == merged.end) {
+                merged.end = next.end;
             }
-
-            let rendered = if mapping.logical.end - mapping.logical.start
-                == mapping.rendered.end - mapping.rendered.start
-            {
-                let start = logical.start.max(mapping.logical.start) - mapping.logical.start;
-                let end = logical.end.min(mapping.logical.end) - mapping.logical.start;
-                mapping.rendered.start + start..mapping.rendered.start + end
-            } else {
-                // 1 byteのtabは複数spaceへ展開される。regex spanがtab byteと交差したら、
-                // このrowに含まれる展開cellをまとめて強調する。
-                mapping.rendered.clone()
-            };
-
-            if let Some(previous) = ranges.last_mut()
-                && previous.end == rendered.start
-            {
-                previous.end = rendered.end;
-            } else {
-                ranges.push(rendered);
-            }
-        }
-        ranges
+            Some(merged)
+        })
     }
 
     /// Logical byte rangeの1 byte以上をこのrowが描画するかを返す。
@@ -281,9 +284,12 @@ impl VisualRow {
     /// 調べる。Range変換結果をallocateせず、whitespace markerの先頭row判定に使う。
     #[must_use]
     pub fn renders_logical_range(&self, logical: &Range<usize>) -> bool {
-        self.span_map.iter().any(|mapping| {
-            logical.start < mapping.logical.end && logical.end > mapping.logical.start
-        })
+        let first = self
+            .span_map
+            .partition_point(|mapping| mapping.logical.end <= logical.start);
+        self.span_map
+            .get(first)
+            .is_some_and(|mapping| mapping.logical.start < logical.end)
     }
 
     /// 1 logical byte offsetをこのrowのcontent rangeが含むかを返す。
@@ -1186,7 +1192,10 @@ impl LargeLineRows {
                 return Ok(None);
             }
 
-            let Some(unit) = self.reader.next_unit()? else {
+            let Some(unit) = self
+                .reader
+                .next_layout_piece(self.content_width - self.row_width)?
+            else {
                 self.input_finished = true;
                 continue;
             };
@@ -1204,7 +1213,11 @@ impl LargeLineRows {
             })?;
             self.queued_text.push_str(unit.text);
             self.queued_range = Some(unit.logical_range);
-            self.queued_width = UnicodeWidthStr::width(self.queued_text.as_str());
+            self.queued_width = if self.queued_text.is_ascii() {
+                self.queued_text.len()
+            } else {
+                UnicodeWidthStr::width(self.queued_text.as_str())
+            };
             self.content_column = self.content_column.saturating_add(self.queued_width);
         }
     }
@@ -1276,10 +1289,15 @@ impl LargeLineRows {
                 && previous.rendered.end == self.row_text.len()
                 && previous.tab == tab
         });
-        let mapping_count = self
-            .row_mappings
-            .len()
-            .saturating_add(usize::from(!merges_previous));
+        // 公開するmappingはまとめ読みの境界に依存させず、表示unitごとに1件を維持する。
+        let additional = if merges_previous {
+            0
+        } else if text.is_ascii() {
+            text.len()
+        } else {
+            1
+        };
+        let mapping_count = self.row_mappings.len().saturating_add(additional);
         let prospective_weight = std::mem::size_of::<VisualRow>()
             .saturating_add(2 * std::mem::size_of::<usize>())
             .saturating_add(std::mem::size_of::<NavigatorRow>())
@@ -1308,20 +1326,25 @@ impl LargeLineRows {
                     })?;
             previous.rendered.end = rendered.end;
         } else {
-            self.row_mappings.try_reserve_exact(1).map_err(|_| {
-                LayoutError::StreamingRowAllocation {
-                    requested: self
-                        .row_mappings
-                        .len()
-                        .saturating_add(1)
-                        .saturating_mul(std::mem::size_of::<SpanMapping>()),
-                }
-            })?;
-            self.row_mappings.push(SpanMapping {
-                logical,
-                rendered,
-                tab,
-            });
+            self.row_mappings
+                .try_reserve_exact(additional)
+                .map_err(|_| LayoutError::StreamingRowAllocation {
+                    requested: mapping_count.saturating_mul(std::mem::size_of::<SpanMapping>()),
+                })?;
+            if additional == 1 {
+                self.row_mappings.push(SpanMapping {
+                    logical,
+                    rendered,
+                    tab,
+                });
+            } else {
+                self.row_mappings
+                    .extend(logical.zip(rendered).map(|(source, target)| SpanMapping {
+                        logical: source..source + 1,
+                        rendered: target..target + 1,
+                        tab: false,
+                    }));
+            }
         }
         self.row_width = self.row_width.saturating_add(width);
         Ok(())
@@ -1618,12 +1641,22 @@ fn append_metadata_rows(
 }
 
 #[derive(Debug)]
-struct ExpandedText {
-    text: String,
+struct ExpandedText<'a> {
+    text: Cow<'a, str>,
     mappings: Vec<SpanMapping>,
 }
 
-fn expand_tabs_with_mapping(input: &str, tab_width: usize) -> ExpandedText {
+fn expand_tabs_with_mapping(input: &str, tab_width: usize) -> ExpandedText<'_> {
+    if !input.as_bytes().contains(&b'\t') {
+        return ExpandedText {
+            text: Cow::Borrowed(input),
+            mappings: vec![SpanMapping {
+                logical: 0..input.len(),
+                rendered: 0..input.len(),
+                tab: false,
+            }],
+        };
+    }
     let mut text = String::with_capacity(input.len());
     let mut mappings = Vec::new();
     let mut column = 0_usize;
@@ -1665,32 +1698,28 @@ fn expand_tabs_with_mapping(input: &str, tab_width: usize) -> ExpandedText {
             tab: false,
         });
     }
-    if input.is_empty() {
-        mappings.push(SpanMapping {
-            logical: 0..0,
-            rendered: 0..0,
-            tab: false,
-        });
+    ExpandedText {
+        text: Cow::Owned(text),
+        mappings,
     }
-    ExpandedText { text, mappings }
 }
 
 fn map_expanded_segment(
-    expanded: &ExpandedText,
+    expanded: &ExpandedText<'_>,
     segment: Range<usize>,
     logical_offset: usize,
     rendered_offset: usize,
 ) -> Vec<SpanMapping> {
-    expanded
-        .mappings
+    let mappings = &expanded.mappings;
+    let first = mappings.partition_point(|mapping| {
+        mapping.rendered.end <= segment.start && !mapping.rendered.is_empty()
+    });
+    mappings[first..]
         .iter()
-        .filter_map(|mapping| {
+        .take_while(|mapping| mapping.rendered.start < segment.end || segment.is_empty())
+        .map(|mapping| {
             let start = mapping.rendered.start.max(segment.start);
             let end = mapping.rendered.end.min(segment.end);
-            if start >= end && !(mapping.rendered.is_empty() && segment.is_empty()) {
-                return None;
-            }
-
             let logical = if mapping.logical.end - mapping.logical.start
                 == mapping.rendered.end - mapping.rendered.start
             {
@@ -1701,12 +1730,12 @@ fn map_expanded_segment(
             } else {
                 mapping.logical.start + logical_offset..mapping.logical.end + logical_offset
             };
-            Some(SpanMapping {
+            SpanMapping {
                 logical,
                 rendered: rendered_offset + start.saturating_sub(segment.start)
                     ..rendered_offset + end.saturating_sub(segment.start),
                 tab: mapping.tab,
-            })
+            }
         })
         .collect()
 }
@@ -1801,22 +1830,27 @@ pub fn write_direct_decorated_range<W: Write>(
     if line_range.start >= range_end {
         return writer.flush().map_err(DirectWriteError::Io);
     }
+    let mut output = StyledOutput {
+        writer,
+        styles: Vec::new(),
+    };
     let mut reader = DocumentLineReader::new();
     let mut metadata_reader = DocumentLineMetadataReader::new();
     for index in line_range.start..range_end {
         let line_id = document
             .line_id_at(index)
             .ok_or(DirectWriteError::UnavailableLineIndex { index })?;
-        let metadata = metadata_reader
-            .read(document, line_id)?
+        let prepared = metadata_reader
+            .prepare(document, line_id)?
             .ok_or(DirectWriteError::MissingLine { line_id })?;
+        let metadata = prepared.metadata();
         let gutter = gutter_spec_for_metadata(metadata);
         if line_requires_streaming_layout(metadata, width, tab_width, gutter)? {
             let mut stream = LargeLineRows::new(document, line_id, width, tab_width, gutter)?;
             let mut previous = None;
             while let Some(row) = stream.next_row()? {
-                write_streaming_decorated_row(
-                    writer,
+                write_decorated_row(
+                    &mut output,
                     previous.as_ref(),
                     &row,
                     metadata.kind,
@@ -1827,21 +1861,13 @@ pub fn write_direct_decorated_range<W: Write>(
             }
             continue;
         }
-        let line = reader
-            .read(document, line_id)?
-            .ok_or(DirectWriteError::MissingLine { line_id })?;
+        let line = reader.read_prepared(&prepared)?;
         let gutter = gutter_spec_for_line(&line);
         let line_layout = layout_line(&line, width, tab_width, gutter)?;
-        for (row_index, row) in line_layout.rows().iter().enumerate() {
-            write_decorated_row(
-                writer,
-                line_layout.rows(),
-                &line,
-                decorations,
-                theme,
-                row_index,
-                row,
-            )?;
+        let mut previous = None;
+        for row in line_layout.rows() {
+            write_decorated_row(&mut output, previous, row, line.kind, decorations, theme)?;
+            previous = Some(row);
         }
     }
     writer.flush().map_err(DirectWriteError::Io)
@@ -1879,33 +1905,29 @@ fn write_large_undecorated_row<W: Write>(
     writer.write_all(b"\x1b[0m\n")
 }
 
-fn write_decorated_row<W: Write>(
-    writer: &mut W,
-    line_rows: &[VisualRow],
-    line: &DocumentLineRef<'_>,
-    decorations: &DecorationSet,
-    theme: &Theme,
-    row_index: usize,
-    row: &VisualRow,
-) -> io::Result<()> {
-    let decoration = decorations.line(row.line_id);
-    let syntax = direct_syntax_ranges(row, decoration);
-    let intraline = direct_intraline_ranges(row, line.kind, decoration);
-    let replacements =
-        direct_whitespace_replacements(line_rows, row, row_index, line, decoration, decorations);
-    write_composed_row(
-        writer,
-        row,
-        line.kind,
-        theme,
-        &syntax,
-        &intraline,
-        &replacements,
-    )
+struct StyledOutput<'writer, W> {
+    writer: &'writer mut W,
+    styles: Vec<(Style, Vec<u8>)>,
 }
 
-fn write_streaming_decorated_row<W: Write>(
-    writer: &mut W,
+impl<W: Write> StyledOutput<'_, W> {
+    fn set_style(&mut self, style: Style) -> io::Result<()> {
+        if let Some((_, encoded)) = self.styles.iter().find(|(key, _)| *key == style) {
+            return self.writer.write_all(encoded);
+        }
+        if self.styles.len() == 64 {
+            return write_style(self.writer, style);
+        }
+        let mut encoded = Vec::with_capacity(64);
+        write_style(&mut encoded, style)?;
+        self.writer.write_all(&encoded)?;
+        self.styles.push((style, encoded));
+        Ok(())
+    }
+}
+
+fn write_decorated_row<W: Write>(
+    output: &mut StyledOutput<'_, W>,
     previous: Option<&VisualRow>,
     row: &VisualRow,
     kind: LineKind,
@@ -1913,89 +1935,26 @@ fn write_streaming_decorated_row<W: Write>(
     theme: &Theme,
 ) -> io::Result<()> {
     let decoration = decorations.line(row.line_id);
-    let syntax = direct_syntax_ranges(row, decoration);
-    let intraline = direct_intraline_ranges(row, kind, decoration);
-    let replacements = direct_streaming_whitespace_replacements(
-        previous,
-        row,
-        decoration,
-        decorations.whitespace(),
-    );
-    write_composed_row(writer, row, kind, theme, &syntax, &intraline, &replacements)
-}
-
-fn write_composed_row<W: Write>(
-    writer: &mut W,
-    row: &VisualRow,
-    kind: LineKind,
-    theme: &Theme,
-    syntax: &[(Range<usize>, &crate::highlight::SyntaxSpan)],
-    intraline: &[Range<usize>],
-    replacements: &HashMap<usize, char>,
-) -> io::Result<()> {
-    let gutter_end = if is_source_line(kind) {
-        row.rendered_content_range.start.saturating_sub(1)
+    let replacements = if decorations.whitespace() == crate::cli::WhitespaceChoice::Show {
+        whitespace_replacements(row, decoration, |offset| {
+            previous.is_none_or(|row| !row.renders_logical_range(&(offset..offset + 1)))
+        })
     } else {
-        0
+        HashMap::new()
     };
-    let marker_range = source_marker_range(row, kind);
-    let mut boundaries = vec![0, row.text.len(), gutter_end];
-    if let Some(marker) = &marker_range {
-        boundaries.extend([marker.start, marker.end]);
+    for (range, style) in styled_segments(
+        row,
+        kind,
+        theme,
+        decoration,
+        true,
+        SearchOverlays::default(),
+    ) {
+        output.set_style(style)?;
+        let text = decorated_segment(&row.text, range, &replacements);
+        output.writer.write_all(text.as_bytes())?;
     }
-    for (range, _) in syntax {
-        boundaries.extend([range.start, range.end]);
-    }
-    for range in intraline {
-        boundaries.extend([range.start, range.end]);
-    }
-    boundaries.retain(|offset| *offset <= row.text.len() && row.text.is_char_boundary(*offset));
-    boundaries.sort_unstable();
-    boundaries.dedup();
-
-    for pair in boundaries.windows(2) {
-        let range = pair[0]..pair[1];
-        if range.is_empty() {
-            continue;
-        }
-        let base_role = if marker_range
-            .as_ref()
-            .is_some_and(|marker| marker.start <= range.start && range.end <= marker.end)
-        {
-            marker_role(kind)
-        } else if range.start < gutter_end {
-            SemanticRole::LineNumber
-        } else {
-            row.role
-        };
-        let mut style = theme.style(base_role);
-        if let Some((_, span)) = syntax
-            .iter()
-            .find(|(candidate, _)| candidate.start <= range.start && range.end <= candidate.end)
-        {
-            style = style.patch(theme.syntax_style(
-                span.foreground,
-                span.bold,
-                span.italic,
-                span.underline,
-            ));
-        }
-        if intraline
-            .iter()
-            .any(|candidate| candidate.start <= range.start && range.end <= candidate.end)
-        {
-            let role = match kind {
-                LineKind::Deletion => SemanticRole::IntralineRemoved,
-                LineKind::Addition => SemanticRole::IntralineAdded,
-                _ => row.role,
-            };
-            style = style.patch(theme.style(role));
-        }
-        write_style(writer, style)?;
-        let rendered = replace_direct_whitespace(&row.text, range, replacements);
-        writer.write_all(rendered.as_bytes())?;
-    }
-    writer.write_all(b"\x1b[0m\n")
+    output.writer.write_all(b"\x1b[0m\n")
 }
 
 /// 先頭visual rowのdiff markerだけを返す。折り返し行の同じ位置には空白が入るため、
@@ -2019,160 +1978,191 @@ const fn marker_role(kind: LineKind) -> SemanticRole {
     }
 }
 
-fn direct_syntax_ranges<'decoration>(
-    row: &VisualRow,
-    decoration: Option<&'decoration LineDecoration>,
-) -> Vec<(Range<usize>, &'decoration crate::highlight::SyntaxSpan)> {
-    let spans = decoration.map_or(&[][..], LineDecoration::syntax_spans);
-    let first = spans.partition_point(|span| span.byte_range.end <= row.content_range.start);
-    let end = spans.partition_point(|span| span.byte_range.start < row.content_range.end);
-    spans[first..end]
-        .iter()
-        .flat_map(|span| {
-            row.rendered_ranges_for_logical(span.byte_range.clone())
-                .into_iter()
-                .map(move |range| (range, span))
-        })
-        .collect()
+#[derive(Default)]
+pub(crate) struct SearchOverlays {
+    pub(crate) weak: Vec<Range<usize>>,
+    pub(crate) current: Vec<Range<usize>>,
 }
 
-fn direct_intraline_ranges(
-    row: &VisualRow,
+/// Direct と TUI は同じ境界・優先順位で合成する。各 layer は表示順なので、
+/// 描画済みの範囲を次の区間で再探索しない。
+pub(crate) fn styled_segments<'a>(
+    row: &'a VisualRow,
     kind: LineKind,
-    decoration: Option<&LineDecoration>,
-) -> Vec<Range<usize>> {
-    if !matches!(kind, LineKind::Deletion | LineKind::Addition) {
-        return Vec::new();
-    }
-    let spans = decoration.map_or(&[][..], LineDecoration::intraline_ranges);
-    let first = spans.partition_point(|range| range.end <= row.content_range.start);
-    let end = spans.partition_point(|range| range.start < row.content_range.end);
-    spans[first..end]
+    theme: &'a Theme,
+    decoration: Option<&'a LineDecoration>,
+    show_intraline: bool,
+    search: SearchOverlays,
+) -> impl Iterator<Item = (Range<usize>, Style)> + 'a {
+    let gutter_end = if is_source_line(kind) {
+        row.rendered_content_range.start.saturating_sub(1)
+    } else {
+        0
+    };
+    let gutter_boundary = if row.text.is_char_boundary(gutter_end) {
+        gutter_end
+    } else {
+        0
+    };
+    let mut marker = source_marker_range(row, kind)
+        .map(|range| (range, ()))
+        .into_iter()
+        .peekable();
+
+    // Syntax と intraline の座標は必ず diff marker の後にある。本文の写像は連続で、
+    // 幅を増やすのは tab だけなので、長さが等しければ全域を同じ差分で写せる。
+    let first_byte = row.content_range.start.max(1);
+    let linear =
+        row.content_range.end.saturating_sub(first_byte) == row.rendered_content_range.len();
+    let project = move |range: &Range<usize>| {
+        if linear {
+            let start = range.start.max(first_byte) - first_byte;
+            let end = range
+                .end
+                .min(row.content_range.end)
+                .saturating_sub(first_byte);
+            let origin = row.rendered_content_range.start;
+            (start < end).then_some(origin + start..origin + end)
+        } else {
+            row.mapped_ranges(range.clone()).next()
+        }
+    };
+    let spans = decoration.map_or(&[][..], LineDecoration::syntax_spans);
+    let first = spans.partition_point(|span| span.byte_range.end <= first_byte);
+    let mut syntax = spans[first..]
         .iter()
-        .flat_map(|range| row.rendered_ranges_for_logical(range.clone()))
-        .collect()
+        .take_while(move |span| span.byte_range.start < row.content_range.end)
+        .filter_map(move |span| project(&span.byte_range).map(|range| (range, span)))
+        .peekable();
+    let changes = decoration
+        .filter(|_| show_intraline && matches!(kind, LineKind::Deletion | LineKind::Addition))
+        .map_or(&[][..], LineDecoration::intraline_ranges);
+    let first = changes.partition_point(|range| range.end <= first_byte);
+    let mut intraline = changes[first..]
+        .iter()
+        .take_while(move |range| range.start < row.content_range.end)
+        .filter_map(move |change| project(change).map(|range| (range, ())))
+        .peekable();
+    let search_layer = move |ranges: Vec<Range<usize>>| {
+        ranges
+            .into_iter()
+            .filter(move |range| row.text.get(range.clone()).is_some())
+            .map(|range| (range, ()))
+            .peekable()
+    };
+    let mut weak = search_layer(search.weak);
+    let mut current = search_layer(search.current);
+    let row_style = theme.style(row.role);
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == row.text.len() {
+            return None;
+        }
+        let mut end = if start < gutter_boundary {
+            gutter_boundary
+        } else {
+            row.text.len()
+        };
+        let mut style = if overlay_at(&mut marker, start, &mut end).is_some() {
+            theme.style(marker_role(kind))
+        } else if start < gutter_end {
+            theme.style(SemanticRole::LineNumber)
+        } else {
+            row_style
+        };
+        if let Some(span) = overlay_at(&mut syntax, start, &mut end) {
+            style = style.patch(theme.syntax_style(
+                span.foreground,
+                span.bold,
+                span.italic,
+                span.underline,
+            ));
+        }
+        if overlay_at(&mut intraline, start, &mut end).is_some() {
+            let role = if kind == LineKind::Deletion {
+                SemanticRole::IntralineRemoved
+            } else {
+                SemanticRole::IntralineAdded
+            };
+            style = style.patch(theme.style(role));
+        }
+        if overlay_at(&mut weak, start, &mut end).is_some() {
+            style = style.patch(theme.style(SemanticRole::SearchMatch));
+        }
+        if overlay_at(&mut current, start, &mut end).is_some() {
+            style = style.patch(theme.style(SemanticRole::SearchCurrent));
+        }
+        let range = start..end;
+        start = end;
+        Some((range, style))
+    })
 }
 
-fn direct_whitespace_replacements(
-    line_rows: &[VisualRow],
+fn overlay_at<T: Copy>(
+    ranges: &mut std::iter::Peekable<impl Iterator<Item = (Range<usize>, T)>>,
+    start: usize,
+    end: &mut usize,
+) -> Option<T> {
+    while ranges.next_if(|(range, _)| range.end <= start).is_some() {}
+    let (range, value) = ranges.peek()?;
+    if start < range.start {
+        *end = (*end).min(range.start);
+        None
+    } else {
+        *end = (*end).min(range.end);
+        Some(*value)
+    }
+}
+
+pub(crate) fn whitespace_replacements(
     row: &VisualRow,
-    row_index: usize,
-    line: &DocumentLineRef<'_>,
     decoration: Option<&LineDecoration>,
-    decorations: &DecorationSet,
+    is_primary: impl Fn(usize) -> bool,
 ) -> HashMap<usize, char> {
     let mut replacements = HashMap::new();
-    if decorations.whitespace() != crate::cli::WhitespaceChoice::Show {
-        return replacements;
-    }
-    let Some(decoration) = decoration else {
-        return replacements;
-    };
-    let spans = decoration.intraline_ranges();
-    let first = spans.partition_point(|range| range.end <= row.content_range.start);
-    let end = spans.partition_point(|range| range.start < row.content_range.end);
-    for changed in &spans[first..end] {
-        let visible =
-            changed.start.max(row.content_range.start)..changed.end.min(row.content_range.end);
-        let Some(text) = line.text.get(visible.clone()) else {
-            continue;
-        };
-        for (relative, character) in text.char_indices() {
-            if !matches!(character, ' ' | '\t') {
-                continue;
-            }
-            let logical = visible.start + relative;
-            let logical_range = logical..logical + character.len_utf8();
-            let first_row =
-                row_index == 0 || !line_rows[row_index - 1].renders_logical_range(&logical_range);
-            for mapped in row.rendered_ranges_for_logical(logical_range) {
-                for rendered in mapped.clone() {
-                    if row.text.as_bytes().get(rendered) != Some(&b' ') {
-                        continue;
-                    }
-                    let glyph = if character == '\t' && first_row && rendered == mapped.start {
+    let ranges = decoration.map_or(&[][..], LineDecoration::intraline_ranges);
+    let first = ranges.partition_point(|range| range.end <= row.content_range.start);
+    for changed in ranges[first..]
+        .iter()
+        .take_while(|range| range.start < row.content_range.end)
+    {
+        let mappings = row.span_mappings();
+        let first = mappings.partition_point(|mapping| mapping.logical.end <= changed.start);
+        for mapping in mappings[first..]
+            .iter()
+            .take_while(|mapping| mapping.logical.start < changed.end)
+        {
+            if mapping.is_tab() {
+                let primary = is_primary(mapping.logical.start);
+                for rendered in mapping.rendered.clone() {
+                    let glyph = if primary && rendered == mapping.rendered.start {
                         '→'
                     } else {
                         '·'
                     };
                     replacements.insert(rendered, glyph);
                 }
-            }
-        }
-    }
-    replacements
-}
-
-fn direct_streaming_whitespace_replacements(
-    previous: Option<&VisualRow>,
-    row: &VisualRow,
-    decoration: Option<&LineDecoration>,
-    whitespace: crate::cli::WhitespaceChoice,
-) -> HashMap<usize, char> {
-    let mut replacements = HashMap::new();
-    if whitespace != crate::cli::WhitespaceChoice::Show {
-        return replacements;
-    }
-    let Some(decoration) = decoration else {
-        return replacements;
-    };
-    let changed = decoration.intraline_ranges();
-    if changed.is_empty() {
-        return replacements;
-    }
-
-    for mapping in row.span_mappings() {
-        if !changed
-            .iter()
-            .any(|range| range.start < mapping.logical.end && range.end > mapping.logical.start)
-        {
-            continue;
-        }
-        if mapping.is_tab() {
-            let first_fragment =
-                previous.is_none_or(|row| !row.renders_logical_range(&mapping.logical));
-            for rendered in mapping.rendered.clone() {
-                if row.text.as_bytes().get(rendered) != Some(&b' ') {
-                    continue;
-                }
-                let glyph = if first_fragment && rendered == mapping.rendered.start {
-                    '→'
-                } else {
-                    '·'
-                };
-                replacements.insert(rendered, glyph);
-            }
-            continue;
-        }
-
-        let Some(text) = row.text.get(mapping.rendered.clone()) else {
-            continue;
-        };
-        for (relative, character) in text.char_indices() {
-            if character != ' ' {
                 continue;
             }
-            let logical = mapping.logical.start.saturating_add(relative);
-            let logical_range = logical..logical.saturating_add(1);
-            if changed
-                .iter()
-                .any(|range| range.start < logical_range.end && range.end > logical_range.start)
-            {
-                replacements.insert(mapping.rendered.start + relative, '·');
+            let start =
+                mapping.rendered.start + changed.start.saturating_sub(mapping.logical.start);
+            let end = mapping.rendered.end - mapping.logical.end.saturating_sub(changed.end);
+            for index in memchr::memchr_iter(b' ', &row.text.as_bytes()[start..end]) {
+                replacements.insert(start + index, '·');
             }
         }
     }
     replacements
 }
 
-fn replace_direct_whitespace(
-    text: &str,
+pub(crate) fn decorated_segment<'a>(
+    text: &'a str,
     range: Range<usize>,
     replacements: &HashMap<usize, char>,
-) -> String {
+) -> Cow<'a, str> {
     let source = &text[range.clone()];
-    if replacements.is_empty() {
-        return source.to_owned();
+    if replacements.is_empty() || !source.as_bytes().contains(&b' ') {
+        return Cow::Borrowed(source);
     }
     let mut output = String::with_capacity(source.len());
     for (relative, character) in source.char_indices() {
@@ -2183,7 +2173,7 @@ fn replace_direct_whitespace(
                 .unwrap_or(character),
         );
     }
-    output
+    Cow::Owned(output)
 }
 
 /// File grammarへ入る前のplain/commit metadata lineを、既出document全体のreflowなしで直接書く。
@@ -2826,6 +2816,75 @@ mod tests {
     }
 
     #[test]
+    fn merged_layers_match_logical_projection_on_wrapped_tabs_and_utf8() {
+        let document = parse_bytes(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-let s = \"古\";\n+\tlet s\t= \"新🦀\";\n".as_bytes(),
+        );
+        let theme = Theme::new(crate::cli::ThemeChoice::Dark, ColorLevel::TrueColor);
+        let decorations =
+            DecorationSet::compute(&document, &theme, WhitespaceChoice::Show).unwrap();
+        let line = line_with_kind(&document, LineKind::Addition);
+        let decoration = decorations.line(line.id).unwrap();
+        assert!(!decoration.intraline_ranges().is_empty());
+        let gutter = gutter_spec_for_line(&line.as_borrowed());
+        for (width, tab_width) in [(16, 16), (19, 4), (100, 1)] {
+            let layout = layout_line(&line.as_borrowed(), width, tab_width, gutter).unwrap();
+            for row in layout.rows() {
+                let weak = row.rendered_ranges_for_logical(1..9);
+                let current = row.rendered_ranges_for_logical(6..9);
+                let segments: Vec<_> = styled_segments(
+                    row,
+                    line.kind,
+                    &theme,
+                    Some(decoration),
+                    true,
+                    SearchOverlays {
+                        weak: weak.clone(),
+                        current: current.clone(),
+                    },
+                )
+                .collect();
+                let mut start = 0;
+                for (range, _) in &segments {
+                    assert_eq!(range.start, start);
+                    assert!(!range.is_empty());
+                    assert!(row.text.get(range.clone()).is_some());
+                    start = range.end;
+                }
+                assert_eq!(start, row.text.len());
+                for span in decoration.syntax_spans() {
+                    let syntax =
+                        theme.syntax_style(span.foreground, span.bold, span.italic, span.underline);
+                    for byte in row.mapped_ranges(span.byte_range.clone()).flatten() {
+                        let mut style = theme.style(row.role).patch(syntax);
+                        let changed = decoration.intraline_ranges().iter().any(|range| {
+                            row.mapped_ranges(range.clone())
+                                .any(|range| range.contains(&byte))
+                        });
+                        for (active, role) in [
+                            (changed, SemanticRole::IntralineAdded),
+                            (
+                                weak.iter().any(|r| r.contains(&byte)),
+                                SemanticRole::SearchMatch,
+                            ),
+                            (
+                                current.iter().any(|r| r.contains(&byte)),
+                                SemanticRole::SearchCurrent,
+                            ),
+                        ] {
+                            if active {
+                                style = style.patch(theme.style(role));
+                            }
+                        }
+                        let actual = segments.iter().find(|(r, _)| r.contains(&byte)).unwrap();
+                        assert_eq!(actual.1, style);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn decorated_direct_output_visualizes_changed_whitespace() {
         let document = parse_bytes(
             b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-\tfoo\n+    foo\n",
@@ -2960,6 +3019,35 @@ mod tests {
                     expected.rendered_ranges_for_logical(offset..offset + 1),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn streaming_ascii_runs_preserve_grapheme_mappings_at_wrap_and_chunk_edges() {
+        let mut input = "x".repeat(CHUNKED_LINE_RAW_BYTES - 2);
+        input.push_str("e\u{301}0123456789#\u{fe0f}\u{20e3}abc🇯🇵def👩‍💻");
+        let document = parse_bytes(input.as_bytes());
+        let id = document.line_id_at(0).unwrap();
+        for width in [17, 120] {
+            let mut stream =
+                LargeLineRows::new(&document, id, width, 4, GutterSpec::default()).unwrap();
+            for segment in wrap_hard(&input, width) {
+                let row = stream.next_row().unwrap().unwrap();
+                assert_eq!(row.content_range, segment.byte_range);
+                let expected = input[segment.byte_range.clone()]
+                    .grapheme_indices(true)
+                    .map(|(start, text)| {
+                        let offset = segment.byte_range.start + start;
+                        SpanMapping {
+                            logical: offset..offset + text.len(),
+                            rendered: start..start + text.len(),
+                            tab: false,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(row.span_mappings(), expected);
+            }
+            assert!(stream.next_row().unwrap().is_none());
         }
     }
 

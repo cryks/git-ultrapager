@@ -1,9 +1,9 @@
 //! Raw Git outputをstore-backed commit / file / hunk snapshotへ変換するincremental parser。
 //!
 //! Parserはreaderが[`AppendStore`]へcommit済みのchunkとabsolute offsetだけを受け取る。
-//! [`AnsiStripper::push_indexed`]のcallbackでは表示byteとopaque raw-line spanだけを再利用bufferへ集め、
-//! callback終了後にGit grammarを適用する。Line textは未完の末尾1行と解析中1行だけに置き、確定後は
-//! [`DocumentBuilder`]がraw rangeと固定長metadataを保存する。
+//! そのまま表示できるchunkは借用し、ANSI除去が必要な場合だけ表示byteとraw-line spanを
+//! 再利用bufferへ集める。どちらも同じtrackerでraw境界を確定し、[`DocumentBuilder`]には
+//! raw rangeと固定長metadataだけを保存する。
 //!
 //! 1行の構造更新後にrecord appendが失敗すると、open file countなどを巻き戻せない。最初のfailureで
 //! parserをpoisonし、その後のpush/finish/snapshotを拒否するため、不整合なsnapshotは公開しない。
@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::ansi::{
     AnsiStripper, EscapeError, MAX_DEFERRED_OUTPUT_BYTES, RawOffsetOverflow,
-    StreamingInteractiveEscaper, escape_path_bytes,
+    StreamingInteractiveEscaper, escape_path_bytes, unescaped_text,
 };
 use crate::document::{AppendDocumentLine, DocumentBuilder, DocumentError, DocumentSnapshot};
 use crate::document_store::{RawLineSpan, RawLineSpanError};
@@ -444,12 +444,58 @@ impl GitParser {
                 });
             }
 
-            self.collect_indexed(slice_start, slice)?;
-            self.consume_collected()?;
+            if let Some(text) = self.ansi.plain_chunk(slice) {
+                self.consume_plain(slice_start, text)?;
+            } else {
+                self.collect_indexed(slice_start, slice)?;
+                self.consume_collected()?;
+            }
             self.raw_cursor = slice_end;
             slice_start = slice_end;
         }
         debug_assert_eq!(slice_start, raw_end);
+        Ok(())
+    }
+
+    /// ANSI の保留も escape 対象もなければ、raw 上の LF と表示行の末尾は一致する。
+    /// Chunk 間でつながる行だけは直前の末尾 CR、UTF-8、長大行の状態を引き継ぐ。
+    fn consume_plain(&mut self, base: u64, text: &str) -> Result<(), ParseError> {
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', text.as_bytes()) {
+            let span = self.tracker.observe(base + end as u64, b'\n')?.ok_or(
+                ParseError::LineBoundaryMismatch {
+                    line_breaks: 1,
+                    spans: 0,
+                },
+            )?;
+            let line = &text[start..end];
+            if self.pending_line.has_pending_input() {
+                let mut pending = mem::take(&mut self.pending_line);
+                self.complete_pending_line(&mut pending, line.as_bytes(), span)?;
+                self.pending_line = pending;
+            } else {
+                self.process_line(line, span)?;
+            }
+            start = end + 1;
+        }
+        let tail = &text.as_bytes()[start..];
+        if let Some(&byte) = tail.last() {
+            self.tracker.observe(base + text.len() as u64 - 1, byte)?;
+            self.pending_line.push_sanitized(tail)?;
+        }
+        Ok(())
+    }
+
+    fn complete_pending_line(
+        &mut self,
+        pending: &mut BoundedLineAccumulator,
+        line: &[u8],
+        span: RawLineSpan,
+    ) -> Result<(), ParseError> {
+        pending.push_sanitized(line)?;
+        pending.finish(true)?;
+        self.process_accumulated_line(pending, span)?;
+        pending.reset();
         Ok(())
     }
 
@@ -487,7 +533,7 @@ impl GitParser {
             },
         )?;
         reserve_items(&mut self.emitted, emitted_bound, "ANSI output")?;
-        let raw_line_breaks = input.iter().filter(|byte| **byte == b'\n').count();
+        let raw_line_breaks = memchr::memchr_iter(b'\n', input).count();
         reserve_items(&mut self.completed_spans, raw_line_breaks, "raw line spans")?;
 
         let ansi = &mut self.ansi;
@@ -495,17 +541,32 @@ impl GitParser {
         let emitted = &mut self.emitted;
         let completed_spans = &mut self.completed_spans;
         let mut boundary_error = None;
-        ansi.push_indexed(raw_start, input, |offset, byte| {
-            emitted.push(byte);
-            if boundary_error.is_some() {
+        let mut observe = |offset, byte| {
+            if boundary_error.is_none() {
+                match tracker.observe(offset, byte) {
+                    Ok(Some(span)) => completed_spans.push(span),
+                    Ok(None) => {}
+                    Err(error) => boundary_error = Some(error),
+                }
+            }
+        };
+        ansi.push_runs(raw_start, input, |offset, run| {
+            if let [byte] = run {
+                emitted.push(*byte);
+                observe(offset, *byte);
                 return;
             }
-            match tracker.observe(offset, byte) {
-                Ok(Some(span)) => completed_spans.push(span),
-                Ok(None) => {}
-                Err(error) => boundary_error = Some(error),
+            emitted.extend_from_slice(run);
+            // 連続したraw範囲では各LFと未完行の最終byteだけでtrackerの状態が決まる。
+            for index in memchr::memchr_iter(b'\n', run) {
+                observe(offset + index as u64, b'\n');
             }
-        })?;
+            if let Some(&last) = run.last()
+                && last != b'\n'
+            {
+                observe(offset + (run.len() - 1) as u64, last);
+            }
+        });
         if let Some(error) = boundary_error {
             return Err(error.into());
         }
@@ -567,7 +628,7 @@ impl GitParser {
         spans: &mut Vec<RawLineSpan>,
         pending: &mut BoundedLineAccumulator,
     ) -> Result<(), ParseError> {
-        let line_breaks = emitted.iter().filter(|byte| **byte == b'\n').count();
+        let line_breaks = memchr::memchr_iter(b'\n', emitted).count();
         if line_breaks != spans.len() {
             return Err(ParseError::LineBoundaryMismatch {
                 line_breaks,
@@ -579,16 +640,20 @@ impl GitParser {
         for span in spans.drain(..) {
             let relative_end = emitted
                 .get(start..)
-                .and_then(|tail| tail.iter().position(|byte| *byte == b'\n'))
+                .and_then(|tail| memchr::memchr(b'\n', tail))
                 .ok_or(ParseError::LineBoundaryMismatch {
                     line_breaks,
                     spans: line_breaks,
                 })?;
             let end = start + relative_end;
-            pending.push_sanitized(&emitted[start..end])?;
-            pending.finish(true)?;
-            self.process_accumulated_line(pending, span)?;
-            pending.reset();
+            let line = &emitted[start..end];
+            if !pending.has_pending_input()
+                && let Some(text) = unescaped_text(line.strip_suffix(b"\r").unwrap_or(line), true)
+            {
+                self.process_line(text, span)?;
+            } else {
+                self.complete_pending_line(pending, line, span)?;
+            }
             start = end.saturating_add(1);
         }
         pending.push_sanitized(&emitted[start..])
@@ -649,28 +714,26 @@ impl GitParser {
             );
         }
 
-        if self.current_hunk.is_some() {
-            if self.current_file_mode()? == Some(FileMode::Rich) {
-                if let Some(line) = self.consume_rich_hunk_line(prefix)? {
-                    return self.append_current_file_line(
-                        span,
-                        display_len,
-                        line.kind,
-                        line.old_line,
-                        line.new_line,
-                    );
-                }
-                self.mark_current_file_mode(FileMode::Malformed)?;
-                return self.append_current_file_line(
-                    span,
-                    display_len,
-                    LineKind::Fallback,
-                    None,
-                    None,
-                );
-            }
-            let kind = line_kind_for_mode(self.current_file_mode()?.unwrap_or(FileMode::Malformed));
-            return self.append_current_file_line(span, display_len, kind, None, None);
+        if let Some(line) = self.consume_rich_hunk_line(prefix)? {
+            return self.append_current_file_line(
+                span,
+                display_len,
+                line.kind,
+                line.old_line,
+                line.new_line,
+            );
+        }
+        if self.current_hunk.is_some()
+            && let Some(mode) = self.current_file_mode()?
+            && !mode.is_rich()
+        {
+            return self.append_current_file_line(
+                span,
+                display_len,
+                line_kind_for_mode(mode),
+                None,
+                None,
+            );
         }
 
         self.awaiting_new_file_header = false;
@@ -681,6 +744,16 @@ impl GitParser {
 
     fn process_line(&mut self, text: &str, span: RawLineSpan) -> Result<(), ParseError> {
         let line_id = self.next_line_id()?;
+
+        if let Some(line) = self.consume_rich_hunk_line(text)? {
+            return self.append_current_file_line(
+                span,
+                text.len(),
+                line.kind,
+                line.old_line,
+                line.new_line,
+            );
+        }
 
         if let Some(object_id) = parse_commit_header(text) {
             self.close_file(line_id)?;
@@ -872,48 +945,24 @@ impl GitParser {
         }
 
         if self.current_hunk.is_some() {
-            if self.current_file_mode()? == Some(FileMode::Rich) {
-                if let Some(line) = self.consume_rich_hunk_line(text)? {
-                    return self.append_current_file_line(
-                        span,
-                        text.len(),
-                        line.kind,
-                        line.old_line,
-                        line.new_line,
-                    );
-                } else if is_word_diff_line(text) {
-                    self.mark_current_file_mode(FileMode::WordDiff)?;
-                    return self.append_current_file_line(
-                        span,
-                        text.len(),
-                        LineKind::Fallback,
-                        None,
-                        None,
-                    );
+            let mut mode = self.current_file_mode()?.unwrap_or(FileMode::Malformed);
+            if mode.is_rich() {
+                mode = if is_word_diff_line(text) {
+                    FileMode::WordDiff
                 } else if is_submodule_line(text) {
-                    self.mark_current_file_mode(FileMode::Submodule)?;
-                    return self.append_current_file_line(
-                        span,
-                        text.len(),
-                        LineKind::Submodule,
-                        None,
-                        None,
-                    );
+                    FileMode::Submodule
                 } else {
-                    self.mark_current_file_mode(FileMode::Malformed)?;
-                    return self.append_current_file_line(
-                        span,
-                        text.len(),
-                        LineKind::Fallback,
-                        None,
-                        None,
-                    );
-                }
-            } else {
-                let kind =
-                    line_kind_for_mode(self.current_file_mode()?.unwrap_or(FileMode::Malformed));
-                return self.append_current_file_line(span, text.len(), kind, None, None);
+                    FileMode::Malformed
+                };
+                self.mark_current_file_mode(mode)?;
             }
+            return self.append_current_file_line(
+                span,
+                text.len(),
+                line_kind_for_mode(mode),
+                None,
+                None,
+            );
         }
 
         // inline submodule diff の `index` / `---` / `+++` は外側 file の path/status を
@@ -1030,58 +1079,47 @@ impl GitParser {
         self.append_current_file_line(span, text.len(), kind, None, None)
     }
 
-    fn consume_rich_hunk_line(&mut self, text: &str) -> Result<Option<RichHunkLine>, ParseError> {
-        let Some(marker) = text.as_bytes().first().copied() else {
+    /// Unified hunk 内で行数が残っている ` ` / `+` / `-` 行は、本文が header と
+    /// 同じでも source。巨大行も先頭 marker だけで通常の行と同じように扱える。
+    fn consume_rich_hunk_line(&mut self, prefix: &str) -> Result<Option<RichHunkLine>, ParseError> {
+        let (Some(cursor), Some(file_id)) = (self.current_hunk.as_mut(), self.current_file) else {
             return Ok(None);
         };
-        let Some(cursor) = self.current_hunk else {
-            return Ok(None);
-        };
-
-        let (kind, old_line, new_line) = match marker {
-            b' ' if cursor.old_remaining > 0 && cursor.new_remaining > 0 => (
+        let (kind, old_line, new_line) = match prefix.as_bytes().first() {
+            Some(b' ') if cursor.old_remaining > 0 && cursor.new_remaining > 0 => (
                 LineKind::Context,
                 Some(cursor.old_next),
                 Some(cursor.new_next),
             ),
-            b'-' if cursor.old_remaining > 0 => (LineKind::Deletion, Some(cursor.old_next), None),
-            b'+' if cursor.new_remaining > 0 => (LineKind::Addition, None, Some(cursor.new_next)),
+            Some(b'-') if cursor.old_remaining > 0 => {
+                (LineKind::Deletion, Some(cursor.old_next), None)
+            }
+            Some(b'+') if cursor.new_remaining > 0 => {
+                (LineKind::Addition, None, Some(cursor.new_next))
+            }
             _ => return Ok(None),
         };
-
-        if let Some(active) = self.current_hunk.as_mut() {
-            match kind {
-                LineKind::Context => {
-                    active.old_next = active.old_next.saturating_add(1);
-                    active.new_next = active.new_next.saturating_add(1);
-                    active.old_remaining = active.old_remaining.saturating_sub(1);
-                    active.new_remaining = active.new_remaining.saturating_sub(1);
-                }
-                LineKind::Deletion => {
-                    active.old_next = active.old_next.saturating_add(1);
-                    active.old_remaining = active.old_remaining.saturating_sub(1);
-                }
-                LineKind::Addition => {
-                    active.new_next = active.new_next.saturating_add(1);
-                    active.new_remaining = active.new_remaining.saturating_sub(1);
-                }
-                _ => {}
-            }
+        if self.document.open_file(file_id)?.mode != FileMode::Rich {
+            return Ok(None);
         }
-
-        if let Some(file_id) = self.current_file {
-            let file = self.document.open_file_mut(file_id)?;
-            match kind {
-                LineKind::Deletion => {
-                    file.deletions = file.deletions.map(|value| value.saturating_add(1));
-                }
-                LineKind::Addition => {
-                    file.additions = file.additions.map(|value| value.saturating_add(1));
-                }
-                _ => {}
-            }
+        if old_line.is_some() {
+            cursor.old_next = cursor.old_next.saturating_add(1);
+            cursor.old_remaining -= 1;
         }
-
+        if new_line.is_some() {
+            cursor.new_next = cursor.new_next.saturating_add(1);
+            cursor.new_remaining -= 1;
+        }
+        let file = self.document.open_file_mut(file_id)?;
+        match kind {
+            LineKind::Deletion => {
+                file.deletions = file.deletions.map(|value| value.saturating_add(1))
+            }
+            LineKind::Addition => {
+                file.additions = file.additions.map(|value| value.saturating_add(1))
+            }
+            _ => {}
+        }
         Ok(Some(RichHunkLine {
             kind,
             old_line,

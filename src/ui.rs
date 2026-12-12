@@ -23,8 +23,10 @@ use crate::bounded_text::{
     BoundedDocumentTextReader, BoundedTextError, BoundedTextRead, MAX_EAGER_TEXT_RAW_BYTES,
 };
 use crate::cli::WhitespaceChoice;
-use crate::decorations::{DecorationSet, LineDecoration};
-use crate::direct::VisualRow;
+use crate::decorations::DecorationSet;
+use crate::direct::{
+    SearchOverlays, VisualRow, decorated_segment, styled_segments, whitespace_replacements,
+};
 use crate::document::{
     DocumentError, DocumentIdentity, DocumentLineMetadata, DocumentLineMetadataReader,
 };
@@ -1563,7 +1565,7 @@ fn render_visual_row<'line>(
     lines: &FrameLines,
 ) -> Line<'line> {
     let Some(metadata) = lines.metadata(row.line_id) else {
-        return Line::from(Span::styled(row.text.clone(), theme.style(row.role)));
+        return Line::from(Span::styled(row.text.as_str(), theme.style(row.role)));
     };
     if row.text.is_empty()
         && displayed_current_match(state).is_some_and(|current| {
@@ -1577,281 +1579,32 @@ fn render_visual_row<'line>(
         return Line::from(Span::styled("▏", theme.style(SemanticRole::SearchCurrent)));
     }
 
-    let gutter_end = source_content_start(row, metadata.kind)
-        .map(|start| start.saturating_sub(1))
-        .unwrap_or(0);
-    let marker_range = diff_marker_range(row, metadata.kind);
+    if row.text.is_empty() {
+        return Line::from(Span::styled(row.text.as_str(), theme.style(row.role)));
+    }
     let line_decoration = decorations.line(row.line_id);
-    let mut syntax = syntax_overlays(row, line_decoration);
-    syntax.sort_by_key(|overlay| (overlay.range.start, overlay.range.end));
-    let mut intraline = if decorations.whitespace() == state.whitespace() {
-        intraline_overlays(row, metadata.kind, line_decoration)
-    } else {
-        Vec::new()
-    };
-    intraline.sort_by_key(|overlay| (overlay.range.start, overlay.range.end));
     let search = search_overlays(state, row, row_index, metadata, weak_matches);
     let replacements = if decorations.whitespace() == WhitespaceChoice::Show
         && decorations.whitespace() == state.whitespace()
     {
-        whitespace_replacements(state, row, row_index, line_decoration)
+        whitespace_replacements(row, line_decoration, |offset| {
+            state.visible_row_is_primary_for_offset(row_index, offset)
+        })
     } else {
         HashMap::new()
     };
 
-    let mut boundaries = vec![0, row.text.len(), gutter_end];
-    if let Some(marker) = &marker_range {
-        boundaries.extend([marker.start, marker.end]);
-    }
-    extend_boundaries(&mut boundaries, &syntax);
-    extend_boundaries(&mut boundaries, &intraline);
-    extend_boundaries(&mut boundaries, &search.weak);
-    extend_boundaries(&mut boundaries, &search.current);
-    boundaries.retain(|offset| *offset <= row.text.len() && row.text.is_char_boundary(*offset));
-    boundaries.sort_unstable();
-    boundaries.dedup();
-
-    if boundaries.len() == 1 {
-        return Line::from(Span::styled(row.text.clone(), theme.style(row.role)));
-    }
-
-    let mut syntax_cursor = 0_usize;
-    let mut intraline_cursor = 0_usize;
-    let mut weak_search_cursor = 0_usize;
-    let mut current_search_cursor = 0_usize;
-    let spans = boundaries
-        .windows(2)
-        .filter_map(|window| {
-            let range = window[0]..window[1];
-            if range.is_empty() {
-                return None;
-            }
-            let base_role = if marker_range
-                .as_ref()
-                .is_some_and(|marker| marker.start <= range.start && range.end <= marker.end)
-            {
-                match metadata.kind {
-                    LineKind::Deletion => SemanticRole::DeletionMarker,
-                    LineKind::Addition => SemanticRole::AdditionMarker,
-                    _ => unreachable!("diff marker range exists only for changed source lines"),
-                }
-            } else if range.start < gutter_end {
-                SemanticRole::LineNumber
-            } else {
-                row.role
-            };
-            let mut style = theme.style(base_role);
-            if let Some(candidate) = covering_overlay(&syntax, &mut syntax_cursor, &range) {
-                style = style.patch(theme.syntax_style(
-                    candidate.foreground,
-                    candidate.bold,
-                    candidate.italic,
-                    candidate.underline,
-                ));
-            }
-            if let Some(candidate) = covering_overlay(&intraline, &mut intraline_cursor, &range) {
-                style = style.patch(theme.style(candidate.role));
-            }
-            if let Some(candidate) = covering_overlay(&search.weak, &mut weak_search_cursor, &range)
-            {
-                style = style.patch(theme.style(candidate.role));
-            }
-            if let Some(candidate) =
-                covering_overlay(&search.current, &mut current_search_cursor, &range)
-            {
-                style = style.patch(theme.style(candidate.role));
-            }
-            Some(Span::styled(
-                decorated_segment(&row.text, range, &replacements),
-                style,
-            ))
-        })
-        .collect::<Vec<_>>();
+    let spans = styled_segments(
+        row,
+        metadata.kind,
+        theme,
+        line_decoration,
+        decorations.whitespace() == state.whitespace(),
+        search,
+    )
+    .map(|(range, style)| Span::styled(decorated_segment(&row.text, range, &replacements), style))
+    .collect::<Vec<_>>();
     Line::from(spans)
-}
-
-#[derive(Clone, Debug)]
-struct MappedSyntax {
-    range: Range<usize>,
-    foreground: (u8, u8, u8),
-    bold: bool,
-    italic: bool,
-    underline: bool,
-}
-
-trait RangedOverlay {
-    fn range(&self) -> &Range<usize>;
-}
-
-impl RangedOverlay for MappedSyntax {
-    fn range(&self) -> &Range<usize> {
-        &self.range
-    }
-}
-
-fn extend_boundaries<T: RangedOverlay>(boundaries: &mut Vec<usize>, overlays: &[T]) {
-    for overlay in overlays {
-        boundaries.push(overlay.range().start);
-        boundaries.push(overlay.range().end);
-    }
-}
-
-fn covering_overlay<'overlay, T: RangedOverlay>(
-    overlays: &'overlay [T],
-    cursor: &mut usize,
-    segment: &Range<usize>,
-) -> Option<&'overlay T> {
-    while overlays
-        .get(*cursor)
-        .is_some_and(|overlay| overlay.range().end <= segment.start)
-    {
-        *cursor += 1;
-    }
-    overlays.get(*cursor).filter(|overlay| {
-        overlay.range().start <= segment.start && segment.end <= overlay.range().end
-    })
-}
-
-fn syntax_overlays(row: &VisualRow, decoration: Option<&LineDecoration>) -> Vec<MappedSyntax> {
-    let Some(decoration) = decoration else {
-        return Vec::new();
-    };
-    let spans = decoration.syntax_spans();
-    let first = spans.partition_point(|span| span.byte_range.end <= row.content_range.start);
-    spans[first..]
-        .iter()
-        .take_while(|span| span.byte_range.start < row.content_range.end)
-        .flat_map(|span| {
-            row.rendered_ranges_for_logical(span.byte_range.clone())
-                .into_iter()
-                .map(|range| MappedSyntax {
-                    range,
-                    foreground: span.foreground,
-                    bold: span.bold,
-                    italic: span.italic,
-                    underline: span.underline,
-                })
-        })
-        .collect()
-}
-
-fn intraline_overlays(
-    row: &VisualRow,
-    kind: LineKind,
-    decoration: Option<&LineDecoration>,
-) -> Vec<StyledRange> {
-    let role = match kind {
-        LineKind::Deletion => SemanticRole::IntralineRemoved,
-        LineKind::Addition => SemanticRole::IntralineAdded,
-        _ => return Vec::new(),
-    };
-    let Some(decoration) = decoration else {
-        return Vec::new();
-    };
-    let ranges = decoration.intraline_ranges();
-    let first = ranges.partition_point(|range| range.end <= row.content_range.start);
-    ranges[first..]
-        .iter()
-        .take_while(|range| range.start < row.content_range.end)
-        .flat_map(|range| row.rendered_ranges_for_logical(range.clone()))
-        .map(|range| StyledRange { range, role })
-        .collect()
-}
-
-fn whitespace_replacements(
-    state: &AppState,
-    row: &VisualRow,
-    row_index: usize,
-    decoration: Option<&LineDecoration>,
-) -> HashMap<usize, char> {
-    let mut replacements = HashMap::new();
-    let Some(decoration) = decoration else {
-        return replacements;
-    };
-    let ranges = decoration.intraline_ranges();
-    let first = ranges.partition_point(|range| range.end <= row.content_range.start);
-    for changed in ranges[first..]
-        .iter()
-        .take_while(|range| range.start < row.content_range.end)
-    {
-        for mapping in row.span_mappings() {
-            let logical_start = changed.start.max(mapping.logical.start);
-            let logical_end = changed.end.min(mapping.logical.end);
-            if logical_start >= logical_end {
-                continue;
-            }
-
-            if mapping.is_tab() {
-                let primary =
-                    state.visible_row_is_primary_for_offset(row_index, mapping.logical.start);
-                for rendered in mapping.rendered.clone() {
-                    if row.text.as_bytes().get(rendered) == Some(&b' ') {
-                        let glyph = if primary && rendered == mapping.rendered.start {
-                            '→'
-                        } else {
-                            '·'
-                        };
-                        replacements.insert(rendered, glyph);
-                    }
-                }
-                continue;
-            }
-
-            if mapping.logical.len() != mapping.rendered.len() {
-                continue;
-            }
-            let rendered_start = mapping.rendered.start + logical_start - mapping.logical.start;
-            let rendered_end = mapping.rendered.start + logical_end - mapping.logical.start;
-            let Some(text) = row.text.get(rendered_start..rendered_end) else {
-                continue;
-            };
-            for (relative, character) in text.char_indices() {
-                if character == ' ' {
-                    replacements.insert(rendered_start + relative, '·');
-                }
-            }
-        }
-    }
-    replacements
-}
-
-fn decorated_segment(
-    text: &str,
-    range: Range<usize>,
-    replacements: &HashMap<usize, char>,
-) -> String {
-    let source = &text[range.clone()];
-    if replacements.is_empty() {
-        return source.to_owned();
-    }
-    let mut output = String::with_capacity(source.len());
-    for (relative, character) in source.char_indices() {
-        output.push(
-            replacements
-                .get(&(range.start + relative))
-                .copied()
-                .unwrap_or(character),
-        );
-    }
-    output
-}
-
-#[derive(Clone, Debug)]
-struct StyledRange {
-    range: Range<usize>,
-    role: SemanticRole,
-}
-
-impl RangedOverlay for StyledRange {
-    fn range(&self) -> &Range<usize> {
-        &self.range
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct SearchOverlays {
-    weak: Vec<StyledRange>,
-    current: Vec<StyledRange>,
 }
 
 fn search_overlays(
@@ -1869,12 +1622,7 @@ fn search_overlays(
         .iter()
         .take_while(|found| found.start < row.content_range.end)
     {
-        for mapped in map_logical_range(row, found.clone()) {
-            overlays.weak.push(StyledRange {
-                range: mapped,
-                role: SemanticRole::SearchMatch,
-            });
-        }
+        overlays.weak.extend(row.mapped_ranges(found.clone()));
     }
 
     if let Some(current) = current
@@ -1884,26 +1632,20 @@ fn search_overlays(
             if row_contains_logical_offset(state, row_index, current.byte_range.start, metadata)
                 && let Some(marker) = current_row_marker(row, metadata.kind)
             {
-                overlays.current.push(StyledRange {
-                    range: marker,
-                    role: SemanticRole::SearchCurrent,
-                });
+                overlays.current.push(marker);
             }
         } else {
-            for mapped in map_logical_range(row, current.byte_range.clone()) {
-                overlays.current.push(StyledRange {
-                    range: mapped,
-                    role: SemanticRole::SearchCurrent,
-                });
-            }
+            overlays
+                .current
+                .extend(row.mapped_ranges(current.byte_range.clone()));
         }
     }
     overlays
         .weak
-        .sort_by_key(|overlay| (overlay.range.start, overlay.range.end));
+        .sort_unstable_by_key(|range| (range.start, range.end));
     overlays
         .current
-        .sort_by_key(|overlay| (overlay.range.start, overlay.range.end));
+        .sort_unstable_by_key(|range| (range.start, range.end));
     overlays
 }
 
@@ -1931,10 +1673,6 @@ fn displayed_current_match(state: &AppState) -> Option<&SearchMatch<crate::model
     state.search().current_match()
 }
 
-fn map_logical_range(row: &VisualRow, logical: Range<usize>) -> Vec<Range<usize>> {
-    row.rendered_ranges_for_logical(logical)
-}
-
 fn source_content_start(row: &VisualRow, kind: LineKind) -> Option<usize> {
     if !is_source(kind) {
         return None;
@@ -1948,18 +1686,6 @@ fn current_row_marker(row: &VisualRow, kind: LineKind) -> Option<Range<usize>> {
         return next_grapheme_range(&row.text, start);
     }
     next_grapheme_range(&row.text, 0)
-}
-
-/// 先頭visual rowに実在する`-` / `+`だけを返し、折り返し行の空白は行番号色のまま残す。
-fn diff_marker_range(row: &VisualRow, kind: LineKind) -> Option<Range<usize>> {
-    let marker = match kind {
-        LineKind::Deletion => "-",
-        LineKind::Addition => "+",
-        _ => return None,
-    };
-    let end = row.rendered_content_range.start.checked_sub("│".len())?;
-    let start = end.checked_sub(marker.len())?;
-    (row.text.get(start..end)? == marker).then_some(start..end)
 }
 
 fn row_contains_logical_offset(

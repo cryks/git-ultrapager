@@ -27,9 +27,8 @@ use crate::model::{
 };
 use crate::storage::StructuralStorage;
 use crate::structure_store::{
-    OpenCommit, OpenFile, OpenHunk, StoredFileMetadata, StoredHunk, StructureBuilder,
-    StructureCounts, StructureFileLineBounds, StructureMetadataReader, StructureSnapshot,
-    StructureStoreError,
+    OpenCommit, OpenFile, OpenHunk, StructureBuilder, StructureCounts, StructureFileLineBounds,
+    StructureMetadataReader, StructureSnapshot, StructureStoreError,
 };
 
 /// Document snapshotの構築、metadata検証、lazy decodeに失敗した理由。
@@ -493,7 +492,7 @@ impl fmt::Debug for DocumentSnapshot {
 #[derive(Debug, Default)]
 pub struct DocumentLineReader {
     decoder: LineDecoder,
-    structure: StructureMetadataReader,
+    parents: LineParentsReader,
 }
 
 impl DocumentLineReader {
@@ -502,7 +501,7 @@ impl DocumentLineReader {
     pub const fn new() -> Self {
         Self {
             decoder: LineDecoder::new(),
-            structure: StructureMetadataReader::new(),
+            parents: LineParentsReader::new(),
         }
     }
 
@@ -515,12 +514,24 @@ impl DocumentLineReader {
         document: &DocumentSnapshot,
         line_id: LineId,
     ) -> Result<Option<DocumentLineRef<'a>>, DocumentError> {
-        let Self { decoder, structure } = self;
+        let Self { decoder, parents } = self;
         let Some(decoded) = decoder.decode(&document.lines, line_id.get())? else {
             return Ok(None);
         };
-        let metadata = metadata_from_record(document, line_id, decoded.record, structure)?;
+        let metadata = parents.metadata(document, line_id, decoded.record)?;
         Ok(Some(line_ref(metadata, decoded.text)))
+    }
+
+    pub(crate) fn read_prepared(
+        &mut self,
+        line: &PreparedLine<'_>,
+    ) -> Result<DocumentLineRef<'_>, DocumentError> {
+        let text = self.decoder.decode_record(
+            &line.document.lines,
+            line.metadata.id.get(),
+            line.record,
+        )?;
+        Ok(line_ref(line.metadata, text))
     }
 
     /// Stable IDをdecodeし、readerの次回利用後も保持できるowned valueへcopyする。
@@ -535,11 +546,29 @@ impl DocumentLineReader {
     }
 }
 
+/// 親構造を検証した record と元 snapshot を分離せずに渡す。上限判定後の
+/// text 復元では、同じ line table と親構造を再び読む必要がない。
+pub(crate) struct PreparedLine<'snapshot> {
+    document: &'snapshot DocumentSnapshot,
+    metadata: DocumentLineMetadata,
+    record: LogicalLineRecord,
+}
+
+impl PreparedLine<'_> {
+    pub(crate) fn document(&self) -> &DocumentSnapshot {
+        self.document
+    }
+
+    pub(crate) fn metadata(&self) -> DocumentLineMetadata {
+        self.metadata
+    }
+}
+
 /// Textを読まず、fixed record metadataだけを順次読む再利用可能reader。
 #[derive(Debug, Default)]
 pub struct DocumentLineMetadataReader {
     record_buffer: Vec<u8>,
-    structure: StructureMetadataReader,
+    parents: LineParentsReader,
 }
 
 impl DocumentLineMetadataReader {
@@ -548,7 +577,7 @@ impl DocumentLineMetadataReader {
     pub const fn new() -> Self {
         Self {
             record_buffer: Vec::new(),
-            structure: StructureMetadataReader::new(),
+            parents: LineParentsReader::new(),
         }
     }
 
@@ -558,13 +587,26 @@ impl DocumentLineMetadataReader {
         document: &DocumentSnapshot,
         line_id: LineId,
     ) -> Result<Option<DocumentLineMetadata>, DocumentError> {
+        Ok(self.prepare(document, line_id)?.map(|line| line.metadata))
+    }
+
+    pub(crate) fn prepare<'snapshot>(
+        &mut self,
+        document: &'snapshot DocumentSnapshot,
+        line_id: LineId,
+    ) -> Result<Option<PreparedLine<'snapshot>>, DocumentError> {
         let Some(record) = document
             .lines
             .record_with_buffer(line_id.get(), &mut self.record_buffer)?
         else {
             return Ok(None);
         };
-        metadata_from_record(document, line_id, record, &mut self.structure).map(Some)
+        let metadata = self.parents.metadata(document, line_id, record)?;
+        Ok(Some(PreparedLine {
+            document,
+            metadata,
+            record,
+        }))
     }
 }
 
@@ -871,28 +913,37 @@ impl DocumentBuilder {
             return Err(DocumentError::LineStoreOutOfSync { expected, actual });
         }
         let line_id = LineId::new(expected);
+        let line_count =
+            u64::try_from(next_line_count).map_err(|_| DocumentError::LineCountOverflow {
+                count: next_line_count,
+            })?;
+        let commit = self.structure.open_commit();
+        let file = self.structure.open_file();
+        let hunk = self.structure.open_hunk();
+        if line.commit_id == commit.map(OpenCommit::id)
+            && line.file_id == file.map(OpenFile::id)
+            && line.hunk_id == hunk.map(OpenHunk::id)
         {
-            // Validation snapshotはopen overlayのArcを共有する。Line bounds更新まで保持すると
-            // `Arc::make_mut`がpathを含むOpenFile全体を各source lineで複製するため、参照検査を
-            // 終えた時点でscopeを閉じ、後段のmutationを唯一所有のoverlayへ適用する。
+            // 現在の親子関係なら snapshot と同じ整合性検査を借用だけで行える。
+            // 確定済みの親を指す場合だけ、table の ID から対応する record を引く。
+            self.structure.validate_current_overlays()?;
+            validate_open_spans(commit, file, hunk, line_count, Some(line_id))?;
+        } else {
             let structure = self.structure.snapshot()?;
             validate_line_references(
                 line_id,
                 line.commit_id,
                 line.file_id,
                 line.hunk_id,
-                line.old_line_number,
-                line.new_line_number,
                 &structure,
-                u64::try_from(next_line_count).map_err(|_| DocumentError::LineCountOverflow {
-                    count: next_line_count,
-                })?,
+                line_count,
                 &mut self.structure_reader,
             )?;
         }
-        if let Some(file_id) = line.file_id
-            && (line.old_line_number.is_some() || line.new_line_number.is_some())
-        {
+        if line.old_line_number.is_some() || line.new_line_number.is_some() {
+            let file_id = line
+                .file_id
+                .ok_or(DocumentError::LineNumberWithoutFile { line_id })?;
             // Boundsはline record append成功後だけ進めるが、更新先のopen overlayは
             // append前に確定する。Finalized fileへの番号付きlineを許すと、record書き込み後に
             // bounds更新だけ失敗し、line tableとstructure tableが分離する。
@@ -922,9 +973,10 @@ impl DocumentBuilder {
             });
         }
 
-        if let Some(file_id) = line.file_id
-            && (line.old_line_number.is_some() || line.new_line_number.is_some())
-        {
+        if line.old_line_number.is_some() || line.new_line_number.is_some() {
+            let file_id = line
+                .file_id
+                .ok_or(DocumentError::LineNumberWithoutFile { line_id })?;
             self.open_file_mut(file_id)?
                 .line_bounds
                 .observe(line.old_line_number, line.new_line_number);
@@ -948,7 +1000,13 @@ impl DocumentBuilder {
             });
         }
         let structure = self.structure.snapshot()?;
-        validate_open_snapshot_spans(&structure, expected)?;
+        validate_open_spans(
+            structure.open_commit(),
+            structure.open_file(),
+            structure.open_hunk(),
+            expected,
+            None,
+        )?;
         Ok(DocumentSnapshot {
             identity: self.identity.clone(),
             revision: DocumentRevision::new(),
@@ -1005,70 +1063,92 @@ impl DocumentBuilder {
     }
 }
 
-fn metadata_from_record(
-    document: &DocumentSnapshot,
-    line_id: LineId,
-    record: LogicalLineRecord,
-    structure_reader: &mut StructureMetadataReader,
-) -> Result<DocumentLineMetadata, DocumentError> {
-    let commit_id = record.commit_id().map(CommitId::new);
-    let file_id = record.file_id().map(FileId::new);
-    let hunk_id = record.hunk_id().map(HunkId::new);
-    let line_count =
-        u64::try_from(document.line_count).map_err(|_| DocumentError::LineCountOverflow {
-            count: document.line_count,
-        })?;
-    let validated = validate_line_references(
-        line_id,
-        commit_id,
-        file_id,
-        hunk_id,
-        record.old_line_number(),
-        record.new_line_number(),
-        &document.structure,
-        line_count,
-        structure_reader,
-    )?;
-    let display_len = if record.display_len_overflowed() {
-        LineDisplayLength::Overflowed
-    } else {
-        LineDisplayLength::Exact(record.display_len())
-    };
-    let mut kind = record.kind();
-    let mut old_line_number = record.old_line_number();
-    let mut new_line_number = record.new_line_number();
-    let file_is_fallback = validated.file.is_some_and(|file| !file.mode.is_rich());
-    let hunk_is_fallback = validated
-        .hunk
-        .is_some_and(|hunk| hunk.kind != HunkKind::Unified);
-    if is_source_line(kind) && (file_is_fallback || hunk_is_fallback) {
-        // Hunk bodyがstream中はrichでも、EOF時の不足行や後続のunsupported markerでfile全体が
-        // fallbackへ変わり得る。Fixed line recordはappend-onlyなので、snapshot世代のparent modeを
-        // typed viewへ反映し、過去に記録したsource番号やstyleを後のsnapshotへ漏らさない。
-        kind = LineKind::Fallback;
-        old_line_number = None;
-        new_line_number = None;
-    }
-    let file_line_bounds = validated.file.map(|file| {
-        if file.mode.is_rich() {
-            file.line_bounds
-        } else {
-            StructureFileLineBounds::default()
+/// 同じ document でも snapshot ごとに親の範囲や fallback 判定は変わる。
+/// 検証結果は同一世代で三つの親 ID と全 span の共通範囲が一致する行だけに使う。
+#[derive(Debug, Default)]
+struct LineParentsReader {
+    structure: StructureMetadataReader,
+    previous: Option<(DocumentRevision, ValidatedLineStructure)>,
+}
+
+impl LineParentsReader {
+    const fn new() -> Self {
+        Self {
+            structure: StructureMetadataReader::new(),
+            previous: None,
         }
-    });
-    Ok(DocumentLineMetadata {
-        id: line_id,
-        kind,
-        commit_id,
-        file_id,
-        hunk_id,
-        old_line_number,
-        new_line_number,
-        file_line_bounds,
-        terminated: record.terminated(),
-        raw_len: record.raw_end().saturating_sub(record.raw_start()),
-        display_len,
-    })
+    }
+
+    fn metadata(
+        &mut self,
+        document: &DocumentSnapshot,
+        line_id: LineId,
+        record: LogicalLineRecord,
+    ) -> Result<DocumentLineMetadata, DocumentError> {
+        let commit_id = record.commit_id().map(CommitId::new);
+        let file_id = record.file_id().map(FileId::new);
+        let hunk_id = record.hunk_id().map(HunkId::new);
+        let validated = match &self.previous {
+            Some((revision, parent))
+                if *revision == document.revision
+                    && parent.commit_id == commit_id
+                    && parent.file_id == file_id
+                    && parent.hunk_id == hunk_id
+                    && parent.lines.contains(&line_id.get()) =>
+            {
+                parent
+            }
+            _ => {
+                let line_count = u64::try_from(document.line_count).map_err(|_| {
+                    DocumentError::LineCountOverflow {
+                        count: document.line_count,
+                    }
+                })?;
+                let refs = validate_line_references(
+                    line_id,
+                    commit_id,
+                    file_id,
+                    hunk_id,
+                    &document.structure,
+                    line_count,
+                    &mut self.structure,
+                )?;
+                &self.previous.insert((document.revision(), refs)).1
+            }
+        };
+        let display_len = if record.display_len_overflowed() {
+            LineDisplayLength::Overflowed
+        } else {
+            LineDisplayLength::Exact(record.display_len())
+        };
+        let mut kind = record.kind();
+        let mut old_line_number = record.old_line_number();
+        let mut new_line_number = record.new_line_number();
+        if file_id.is_none() && (old_line_number.is_some() || new_line_number.is_some()) {
+            return Err(DocumentError::LineNumberWithoutFile { line_id });
+        }
+        if is_source_line(kind) && validated.fallback {
+            // Hunk bodyがstream中はrichでも、EOF時の不足行や後続のunsupported markerでfile全体が
+            // fallbackへ変わり得る。Fixed line recordはappend-onlyなので、snapshot世代のparent modeを
+            // typed viewへ反映し、過去に記録したsource番号やstyleを後のsnapshotへ漏らさない。
+            kind = LineKind::Fallback;
+            old_line_number = None;
+            new_line_number = None;
+        }
+        Ok(DocumentLineMetadata {
+            id: line_id,
+            kind,
+            commit_id,
+            file_id,
+            hunk_id,
+            old_line_number,
+            new_line_number,
+            file_line_bounds: validated.file_line_bounds,
+            terminated: record.terminated(),
+            raw_len: record.raw_end().saturating_sub(record.raw_start()),
+            display_len,
+        })
+    }
 }
 
 fn line_ref(metadata: DocumentLineMetadata, text: &str) -> DocumentLineRef<'_> {
@@ -1086,20 +1166,21 @@ fn line_ref(metadata: DocumentLineMetadata, text: &str) -> DocumentLineRef<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct ValidatedLineStructure {
-    file: Option<StoredFileMetadata>,
-    hunk: Option<StoredHunk>,
+    commit_id: Option<CommitId>,
+    file_id: Option<FileId>,
+    hunk_id: Option<HunkId>,
+    lines: std::ops::Range<u64>,
+    fallback: bool,
+    file_line_bounds: Option<StructureFileLineBounds>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_line_references(
     line_id: LineId,
     commit_id: Option<CommitId>,
     file_id: Option<FileId>,
     hunk_id: Option<HunkId>,
-    old_line_number: Option<u64>,
-    new_line_number: Option<u64>,
     structure: &StructureSnapshot,
     line_count: u64,
     reader: &mut StructureMetadataReader,
@@ -1179,10 +1260,35 @@ fn validate_line_references(
         None
     };
 
-    if file_id.is_none() && (old_line_number.is_some() || new_line_number.is_some()) {
-        return Err(DocumentError::LineNumberWithoutFile { line_id });
+    let mut lines = 0..line_count;
+    for span in [
+        commit.map(|c| c.span),
+        file.map(|f| f.span),
+        hunk.map(|h| h.span),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        lines.start = lines.start.max(span.start.get());
+        lines.end = lines.end.min(span.end_exclusive.unwrap_or(line_count));
     }
-    Ok(ValidatedLineStructure { file, hunk })
+    let fallback = file.is_some_and(|file| !file.mode.is_rich())
+        || hunk.is_some_and(|hunk| hunk.kind != HunkKind::Unified);
+    let file_line_bounds = file.map(|file| {
+        if file.mode.is_rich() {
+            file.line_bounds
+        } else {
+            StructureFileLineBounds::default()
+        }
+    });
+    Ok(ValidatedLineStructure {
+        commit_id,
+        file_id,
+        hunk_id,
+        lines,
+        fallback,
+        file_line_bounds,
+    })
 }
 
 fn validate_structure_span(
@@ -1215,36 +1321,24 @@ fn validate_structure_span(
     Ok(())
 }
 
-fn validate_open_snapshot_spans(
-    structure: &StructureSnapshot,
+fn validate_open_spans(
+    commit: Option<&OpenCommit>,
+    file: Option<&OpenFile>,
+    hunk: Option<&OpenHunk>,
     line_count: u64,
+    appended: Option<LineId>,
 ) -> Result<(), DocumentError> {
-    if let Some(commit) = structure.open_commit() {
-        validate_structure_span(
-            "commit",
-            commit.id().get(),
-            commit.span(),
-            commit.span().start,
-            line_count,
-        )?;
+    let validate = |kind, id, span: LineSpan| {
+        validate_structure_span(kind, id, span, appended.unwrap_or(span.start), line_count)
+    };
+    if let Some(commit) = commit {
+        validate("commit", commit.id().get(), commit.span())?;
     }
-    if let Some(file) = structure.open_file() {
-        validate_structure_span(
-            "file",
-            file.id().get(),
-            file.span(),
-            file.span().start,
-            line_count,
-        )?;
+    if let Some(file) = file {
+        validate("file", file.id().get(), file.span())?;
     }
-    if let Some(hunk) = structure.open_hunk() {
-        validate_structure_span(
-            "hunk",
-            hunk.id().get(),
-            hunk.span(),
-            hunk.span().start,
-            line_count,
-        )?;
+    if let Some(hunk) = hunk {
+        validate("hunk", hunk.id().get(), hunk.span())?;
     }
     Ok(())
 }
@@ -1412,6 +1506,14 @@ mod tests {
         );
 
         let mut reader = DocumentLineReader::new();
+        for (snapshot, bounds) in [
+            (&earlier, earlier_file.line_bounds),
+            (&later, later_file.line_bounds),
+            (&earlier, earlier_file.line_bounds),
+        ] {
+            let source = reader.read(snapshot, first_id).unwrap().unwrap();
+            assert_eq!(source.file_line_bounds, Some(bounds));
+        }
         assert_eq!(
             reader
                 .read(&earlier, second_id)
@@ -1569,13 +1671,17 @@ mod tests {
         assert_eq!(metadata.display_len, LineDisplayLength::Exact(4));
         assert!(!metadata.display_len.exceeds(4));
         assert!(metadata.display_len.exceeds(3));
-        let structure_stats = metadata_reader.structure.statistics();
+        let structure_stats = metadata_reader.parents.structure.statistics();
         assert_eq!(structure_stats.commit_records, 1);
         assert_eq!(structure_stats.file_records, 1);
         assert_eq!(structure_stats.hunk_records, 1);
         let capacity = metadata_reader.record_buffer.capacity();
         assert!(capacity >= crate::document_store::LOGICAL_LINE_RECORD_BYTES);
         let _ = metadata_reader.read(&snapshot, line_id).unwrap();
+        assert_eq!(
+            metadata_reader.parents.structure.statistics(),
+            structure_stats
+        );
         assert_eq!(metadata_reader.record_buffer.capacity(), capacity);
     }
 
@@ -1824,6 +1930,7 @@ mod tests {
             fallback_line.file_line_bounds,
             Some(StructureFileLineBounds::default())
         );
+        assert_eq!(reader.read(&rich, line_id).unwrap(), Some(rich_line));
     }
 
     #[test]

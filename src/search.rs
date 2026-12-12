@@ -38,6 +38,7 @@ pub struct CompiledSearch {
     pattern: String,
     regex: Regex,
     case_sensitive: bool,
+    independent_literal: bool,
 }
 
 impl CompiledSearch {
@@ -67,10 +68,24 @@ pub fn compile_smart_case(pattern: &str) -> Result<CompiledSearch, regex::Error>
     let regex = RegexBuilder::new(pattern)
         .case_insensitive(!case_sensitive)
         .build()?;
+    // 自己重複するliteralは左からの非重複列と右からの列が異なる（例: aaa中のaa）。
+    // 先頭byteが再出現せず、case foldingも正規表現の解釈も不要な場合だけ逆走できる。
+    let independent_literal = pattern
+        .as_bytes()
+        .split_first()
+        .is_some_and(|(first, tail)| {
+            !tail.contains(first)
+                && (case_sensitive
+                    || pattern
+                        .bytes()
+                        .all(|b| b.is_ascii() && !b.is_ascii_alphabetic()))
+                && regex::escape(pattern) == pattern
+        });
     Ok(CompiledSearch {
         pattern: pattern.to_owned(),
         regex,
         case_sensitive,
+        independent_literal,
     })
 }
 
@@ -259,7 +274,8 @@ pub enum ScanOutcome<Id, Error> {
 
 /// Logical line snapshot を document 順または逆順に scan する。
 ///
-/// backward scan は各 line の候補数を一度数え、対象 ordinal だけを二度目の iterator で取得する。
+/// backward scan は自己重複しない固定文字列なら末尾から探す。それ以外は最後の候補を保持し、
+/// 2件以上遡る場合だけ対象 ordinal を再走査で取得する。
 /// これにより zero-width match が多数ある line でも候補数に比例する `Vec` を確保しない。
 #[must_use]
 pub fn scan_lines<Id: Clone>(
@@ -346,11 +362,16 @@ fn scan_forward<Id: Clone, Source: SearchSource<Id> + ?Sized, Cancel: Fn() -> bo
         } else {
             0
         };
-        for found in compiled.regex.find_iter(line.text) {
+        let base = if compiled.independent_literal {
+            lower_bound
+        } else {
+            0
+        };
+        for found in compiled.regex.find_iter(&line.text[base..]) {
             if cancelled() {
                 return ScanOutcome::Cancelled;
             }
-            if found.start() < lower_bound {
+            if base + found.start() < lower_bound {
                 continue;
             }
             remaining -= 1;
@@ -359,7 +380,7 @@ fn scan_forward<Id: Clone, Source: SearchSource<Id> + ?Sized, Cancel: Fn() -> bo
                     found: Some(SearchMatch {
                         line_id: line.id,
                         line_index,
-                        byte_range: found.range(),
+                        byte_range: base + found.start()..base + found.end(),
                     }),
                     skipped_oversized_lines: skipped,
                     forward_resume: None,
@@ -416,6 +437,9 @@ fn scan_backward<Id: Clone, Source: SearchSource<Id> + ?Sized, Cancel: Fn() -> b
 
     let mut remaining = count.get();
     let mut skipped = 0_usize;
+    let reverse = compiled
+        .independent_literal
+        .then(|| memchr::memmem::FinderRev::new(compiled.pattern()));
     for line_index in (0..=start_line).rev() {
         if cancelled() {
             return ScanOutcome::Cancelled;
@@ -440,51 +464,61 @@ fn scan_backward<Id: Clone, Source: SearchSource<Id> + ?Sized, Cancel: Fn() -> b
         } else {
             line.text.len()
         };
-        let mut candidates = 0_usize;
-        for found in compiled.regex.find_iter(line.text) {
-            if cancelled() {
-                return ScanOutcome::Cancelled;
-            }
-            if found.end() <= upper_bound {
-                candidates = candidates.saturating_add(1);
-            }
-        }
-        if candidates < remaining {
-            remaining -= candidates;
-            continue;
-        }
-
-        let ordinal_from_start = candidates - remaining;
-        let mut ordinal = 0_usize;
         let mut selected = None;
-        for found in compiled.regex.find_iter(line.text) {
-            if cancelled() {
-                return ScanOutcome::Cancelled;
+        if let Some(finder) = &reverse {
+            for start in finder.rfind_iter(&line.text.as_bytes()[..upper_bound]) {
+                if cancelled() {
+                    return ScanOutcome::Cancelled;
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    selected = Some(start..start + compiled.pattern().len());
+                    break;
+                }
             }
-            if found.end() > upper_bound {
+        } else {
+            let mut candidates = 0_usize;
+            // 行を途中で切ると末尾アンカーや貪欲な一致の意味が変わる。全文上の非重複な
+            // 一致は終了位置が単調なので、上限を越えた時点で以降の候補も対象外になる。
+            for found in compiled.regex.find_iter(line.text) {
+                if cancelled() {
+                    return ScanOutcome::Cancelled;
+                }
+                if found.end() > upper_bound {
+                    break;
+                }
+                candidates += 1;
+                selected = Some(found.range());
+            }
+            if candidates < remaining {
+                remaining -= candidates;
                 continue;
             }
-            if ordinal == ordinal_from_start {
-                selected = Some(found);
-                break;
+
+            if remaining > 1 {
+                let ordinal_from_start = candidates - remaining;
+                for (ordinal, found) in compiled.regex.find_iter(line.text).enumerate() {
+                    if cancelled() {
+                        return ScanOutcome::Cancelled;
+                    }
+                    if ordinal == ordinal_from_start {
+                        selected = Some(found.range());
+                        break;
+                    }
+                }
             }
-            ordinal = ordinal.saturating_add(1);
         }
-        if let Some(found) = selected {
+        if let Some(byte_range) = selected {
             return ScanOutcome::Completed(ScanResult {
                 found: Some(SearchMatch {
                     line_id: line.id,
                     line_index,
-                    byte_range: found.range(),
+                    byte_range,
                 }),
                 skipped_oversized_lines: skipped,
                 forward_resume: None,
             });
         }
-
-        // 同じ deterministic iterator を二度使うため通常は到達しない。regex backend の契約が
-        // 変わった場合も panic せず、残りの line を探索して not-found へ落とす。
-        remaining = 1;
     }
 
     if cancelled() {

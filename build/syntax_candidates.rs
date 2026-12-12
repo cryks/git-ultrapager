@@ -17,7 +17,8 @@ const MAX_CONTINUATION_CANDIDATES: usize = 64;
 
 type SerializedContinuationCandidate = (String, Vec<String>, Vec<String>);
 type SerializedContinuationCandidates = HashMap<Scope, Vec<SerializedContinuationCandidate>>;
-pub type GeneratedSyntaxAsset = (SyntaxSet, SerializedContinuationCandidates);
+pub type SyntaxMetadata = (ThemeSet, SerializedContinuationCandidates);
+pub type SyntaxBundle = (SyntaxSet, Vec<String>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ContinuationStack {
@@ -31,8 +32,11 @@ struct ContinuationTransition {
 }
 
 /// Runtimeがそのままdeserializeできるsyntax setとscope別(marker, opener regex, pop regex)を生成する。
-pub fn build() -> GeneratedSyntaxAsset {
-    let themes = ThemeSet::load_defaults();
+pub fn build() -> (SyntaxBundle, SyntaxBundle, SyntaxMetadata) {
+    let mut themes = ThemeSet::load_defaults();
+    themes
+        .themes
+        .retain(|name, _| matches!(name.as_str(), "base16-ocean.dark" | "InspiredGitHub"));
     let base = two_face::syntax::extra_newlines();
     let builder = base.clone().into_builder();
     let mut definitions = builder.syntaxes().to_vec();
@@ -60,11 +64,139 @@ pub fn build() -> GeneratedSyntaxAsset {
         }
     }
 
-    let mut rebuilt = SyntaxSetBuilder::new();
-    for definition in definitions {
-        rebuilt.add(definition);
+    let mut unicode = SyntaxSetBuilder::new();
+    let mut ascii = SyntaxSetBuilder::new();
+    let classes = regex::Regex::new(r"\\.|\[(?:[^\[\]\\]|\\.)+\]").unwrap();
+    let mut replacements = HashMap::new();
+    let mut selected = Vec::new();
+    let mut references = Vec::new();
+    for mut definition in definitions {
+        if definition.name == "Plain Text" {
+            verify_plain_text(&definition, &base);
+        }
+        // 変数は grammar 読み込み時に正規表現へ展開済み。実行時の parser は参照しない。
+        definition.variables.clear();
+        unicode.add(definition.clone());
+        if matches!(
+            definition.name.as_str(),
+            "Rust" | "TypeScript" | "TypeScriptReact" | "Go" | "JSON" | "Plain Text"
+        ) {
+            specialize_ascii(&mut definition, &classes, &mut replacements);
+            selected.push(definition.name.clone());
+            for pattern in definition
+                .contexts
+                .values()
+                .flat_map(|context| &context.patterns)
+            {
+                match pattern {
+                    Pattern::Include(reference) => references.push(reference.clone()),
+                    Pattern::Match(pattern) => {
+                        references.extend(pattern.with_prototype.iter().cloned());
+                        if let MatchOperation::Push(targets) | MatchOperation::Set(targets) =
+                            &pattern.operation
+                        {
+                            references.extend_from_slice(targets);
+                        }
+                    }
+                }
+            }
+        } else {
+            // ContextId は文法の通し番号を含む。言語判定の順序と参照先の番号を保ち、
+            // 起動時に展開しなくてよい context だけを省く。
+            definition.contexts.clear();
+        }
+        ascii.add(definition);
     }
-    (rebuilt.build(), candidates)
+    let ascii = ascii.build();
+    // 文法の更新で別の言語を埋め込むようになったら、参照先も同じ bundle に含める。
+    for reference in references {
+        reference
+            .resolve(&ascii)
+            .expect("ASCII bundle must contain all referenced grammars");
+    }
+    (
+        (unicode.build(), Vec::new()),
+        (ascii, selected),
+        (themes, candidates),
+    )
+}
+
+/// Plain Text は本文を照合せず byte 長で遷移を共有する。開始時の空一致から
+/// 規則のない main に入るだけで、本文依存のパターンがないことを確認する。
+fn verify_plain_text(definition: &SyntaxDefinition, base: &SyntaxSet) {
+    let main = &definition.contexts["main"];
+    let entry = &definition.contexts["__main"];
+    let start = &definition.contexts["__start"];
+    assert!(main.patterns.is_empty());
+    assert!(
+        [main, entry, start]
+            .iter()
+            .all(|ctx| ctx.prototype.is_none())
+    );
+    assert!(
+        matches!(&entry.patterns[..], [Pattern::Include(target)] if target.resolve(base).ok() == Some(main))
+    );
+    assert!(matches!(&start.patterns[..], [Pattern::Match(pattern)]
+        if pattern.regex.regex_str().is_empty() && pattern.with_prototype.is_none()
+            && matches!(&pattern.operation, MatchOperation::Push(targets)
+                if matches!(&targets[..], [target] if target.resolve(base).ok() == Some(entry)))));
+}
+
+/// Oniguruma が初回に大きな Unicode 集合を組み立てる識別子の文字クラスを、
+/// 入力全体が ASCII と確定した場合だけ使う文法では同値な範囲へ置き換える。
+/// エスケープや単独のプロパティを範囲に書き換えないよう、角括弧単位で検証する。
+fn specialize_ascii(
+    definition: &mut SyntaxDefinition,
+    classes: &regex::Regex,
+    replacements: &mut HashMap<String, String>,
+) {
+    for pattern in definition
+        .contexts
+        .values_mut()
+        .flat_map(|context| &mut context.patterns)
+    {
+        let Pattern::Match(pattern) = pattern else {
+            continue;
+        };
+        let source = pattern.regex.regex_str();
+        if !source.contains(r"\p{") {
+            continue;
+        }
+        let simplified = classes.replace_all(source, |captures: &regex::Captures<'_>| {
+            let class = &captures[0];
+            if !class.starts_with('[') || !class.contains(r"\p{") {
+                return class.to_owned();
+            }
+            replacements
+                .entry(class.to_owned())
+                .or_insert_with(|| ascii_class(class))
+                .clone()
+        });
+        pattern.regex = syntect::parsing::Regex::new(simplified.into_owned());
+    }
+}
+
+fn ascii_class(class: &str) -> String {
+    // Oniguruma のマルチバイト文字クラス用の照合を保つ。ASCII だけの集合にすると
+    // 識別子が多い行で検索が遅くなる。到達しない非 ASCII 域は一つの範囲にまとめる。
+    let mut simple = class
+        .replace(r"\p{L}", "A-Za-z")
+        .replace(r"\p{N}", "0-9")
+        .replace(r"\p{Nd}", "0-9")
+        .replace(r"\p{Lu}", "A-Z")
+        .replace(r"\p{Ll}", "a-z");
+    simple.insert_str(simple.len() - 1, r"\x{80}-\x{10ffff}");
+    let original = syntect::parsing::Regex::new(class.to_owned());
+    let reduced = syntect::parsing::Regex::new(simple.clone());
+    for byte in 0..=127u8 {
+        let text = char::from(byte).to_string();
+        assert_eq!(
+            original.is_match(&text),
+            reduced.is_match(&text),
+            "{class} {byte}"
+        );
+    }
+    simple
 }
 
 fn add_continuation_markers(

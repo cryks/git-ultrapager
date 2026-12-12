@@ -145,6 +145,49 @@ impl LargeLineTextReader {
         Ok(metadata)
     }
 
+    /// 検索は行全体を連結するため、grapheme境界を求めずUTF-8確定済みのchunkを渡す。
+    /// Prefixを除かずに開始した行でのみ使い、同じ行でunit単位の読み出しとは混在させない。
+    pub(crate) fn next_decoded_chunk(&mut self) -> Result<Option<&str>, LargeLineError> {
+        debug_assert_eq!(self.skip_prefix_bytes, 0);
+        debug_assert!(self.pending.is_empty());
+        Ok(self.decoder.next_chunk()?)
+    }
+
+    /// 折り返し位置までの単幅ASCIIはまとめて渡す。末尾の1文字は次chunkの結合文字や
+    /// variation selectorと同じgraphemeになり得るため、後続もASCIIだと分かるまで確定しない。
+    pub(crate) fn next_layout_piece(
+        &mut self,
+        available: usize,
+    ) -> Result<Option<LargeTextUnit<'_>>, LargeLineError> {
+        if self.pending_boundary.is_none()
+            && self.grapheme_cursor.cur_cursor() == self.visible_emitted
+            && available > 1
+        {
+            let bytes = &self.pending.as_bytes()[self.pending_start..];
+            let limit = available
+                .min(MAX_GRAPHEME_BYTES)
+                .min(bytes.len().saturating_sub(1));
+            let len = bytes[..limit]
+                .iter()
+                .take_while(|&byte| (b' '..=b'~').contains(byte))
+                .count();
+            let len = if len > 0 && !bytes[len].is_ascii() {
+                len - 1
+            } else {
+                len
+            };
+            if len > 1 {
+                let logical_range = self.emit_unit(len)?;
+                self.grapheme_cursor.set_cursor(self.visible_emitted);
+                return Ok(Some(LargeTextUnit {
+                    text: &self.unit,
+                    logical_range,
+                }));
+            }
+        }
+        self.next_unit()
+    }
+
     /// 次のgrapheme/fallback片を返す。返り値は次回呼び出しまで有効。
     pub fn next_unit(&mut self) -> Result<Option<LargeTextUnit<'_>>, LargeLineError> {
         loop {
